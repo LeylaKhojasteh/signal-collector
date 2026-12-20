@@ -179,3 +179,17 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+
+# === Signal Collector: secrets & Telegram sessions ===
+# Ignore any .env variant except the committed template
+.env.*
+!.env.example
+# Telethon session files (local login state)
+*.session
+*.session-journal
+*.session-wal
+*.session-shm
+# Local virtualenv & caches (also covered by the Python defaults above)
+.venv/
+__pycache__/
+*.pyc

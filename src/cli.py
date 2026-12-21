@@ -11,6 +11,7 @@ import sys
 from datetime import datetime
 from typing import Any, Sequence
 
+from src.collectors import live as tg_live
 from src.collectors import telegram as tg
 from src.collectors.history import CollectResult, collect_history
 from src.config import ConfigError, Settings
@@ -73,12 +74,46 @@ def format_collect_result(result: CollectResult) -> str:
 def format_db_totals(totals: dict[str, Any]) -> str:
     lines = [
         f"Database: {totals['sources']} sources | {totals['messages']} messages | "
-        f"{totals['sync_states']} sync_state rows | total size: {_fmt_bytes(totals['db_size_bytes'])}"
+        f"{totals['sync_states']} sync_state rows | total size: {_fmt_bytes(totals['db_size_bytes'])}",
+        f"  message_versions: {totals.get('message_versions', 0)} | deleted messages: "
+        f"{totals.get('deleted_messages', 0)} | live_state rows: {totals.get('live_states', 0)}",
     ]
     table_sizes = totals.get("table_sizes_bytes") or {}
     if table_sizes:
         parts = ", ".join(f"{name}: {_fmt_bytes(size)}" for name, size in sorted(table_sizes.items()))
         lines.append(f"  Table sizes: {parts}")
+    return "\n".join(lines)
+
+
+def format_live_summary(stats: tg_live.LiveStats) -> str:
+    """ASCII summary of a live listen session (no message content)."""
+    duration = "-"
+    if stats.ended_at is not None:
+        duration = f"{(stats.ended_at - stats.started_at).total_seconds():.1f}s"
+    lat = stats.latency_summary()
+    lines = [
+        f"Live listen summary: duration={duration}",
+        f"  Events: new={stats.new_messages} | edited={stats.edited_messages}"
+        f" | deleted_events={stats.deleted_events} (messages marked deleted={stats.deleted_messages_marked})",
+        f"  Duplicates skipped: {stats.duplicates_skipped} | ignored events (non-allowed chats): {stats.ignored_events}",
+        f"  Catch-up: runs={stats.catch_up_runs} | recovered={stats.catch_up_recovered}"
+        f" | errors={stats.catch_up_errors}",
+        f"  Reconnect: disconnects={stats.disconnected_events} | reconnects={stats.reconnects}"
+        f" | recovered_after_reconnect=see catch-up recovered",
+        (f"  Receive latency (new events): count=0 (no new events)"
+         if lat["count"] == 0 else
+         f"  Receive latency (new events): count={lat['count']} min={lat['min_s']}s"
+         f" avg={lat['avg_s']}s max={lat['max_s']}s"),
+    ]
+    if stats.membership:
+        lines.append("  Membership: " + ", ".join(f"{k}={v}" for k, v in sorted(stats.membership.items())))
+    if any(v != "member" for v in stats.membership.values()):
+        lines.append("  Note: Telegram only delivers live channel updates to members; "
+                     "no auto-join was performed.")
+    if stats.errors:
+        shown = "; ".join(stats.errors[:5])
+        suffix = " ..." if len(stats.errors) > 5 else ""
+        lines.append(f"  Errors ({len(stats.errors)}): {shown}{suffix}")
     return "\n".join(lines)
 
 
@@ -107,6 +142,14 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Source (username or numeric id); repeatable. Default: TELEGRAM_PROBE_SOURCES")
     collect.add_argument("--limit", type=int, default=None,
                          help="Max messages per source for this run (default: COLLECT_HISTORY_LIMIT=1000)")
+    listen = sub.add_parser(
+        "listen",
+        help="Listen for live NewMessage/MessageEdited/MessageDeleted events for allowed sources",
+    )
+    listen.add_argument("--source", action="append", default=None,
+                        help="Source (username or numeric id); repeatable. Default: TELEGRAM_PROBE_SOURCES")
+    listen.add_argument("--duration", type=int, default=None,
+                        help="Seconds to listen (default: LIVE_LISTEN_SECONDS=60; 0 = until Ctrl+C)")
     return parser
 
 
@@ -146,6 +189,45 @@ async def _run_collect_history(args: argparse.Namespace, settings: Settings, cli
     finally:
         db.close()
     return 0 if all(r.status == "ok" for r in results) else 1
+
+
+async def _run_listen(args: argparse.Namespace, settings: Settings, client: Any) -> int:
+    sources: tuple[str | int, ...] = tuple(args.source) if args.source else settings.probe_sources
+    if not sources:
+        print("No allowed sources defined (TELEGRAM_PROBE_SOURCES or --source).")
+        return 4
+    duration = args.duration if args.duration is not None else settings.live_listen_seconds
+    if duration < 0:
+        print("--duration must be >= 0 (0 = until Ctrl+C).")
+        return 2
+    try:
+        dsn = settings.require_database_url()
+    except ConfigError as exc:
+        print(f"Config error: {exc}")
+        return 2
+    db = Database(dsn)
+    try:
+        db.connect()
+        db.ensure_schema()
+    except Exception as exc:  # noqa: BLE001 - report DB connection errors cleanly
+        print(f"PostgreSQL connection error: {tg.describe_error(exc)}")
+        return 2
+    stats: tg_live.LiveStats | None = None
+    try:
+        print(f"Live listen: sources={len(sources)} duration="
+              f"{'until Ctrl+C' if duration == 0 else str(duration) + 's'}", flush=True)
+        stats = await tg_live.run_live_listen(
+            client, db, sources, settings=settings, duration=float(duration),
+            print_fn=lambda *a, **k: print(*a, **k, flush=True),
+        )
+        print(format_live_summary(stats))
+        try:
+            print(format_db_totals(db.totals()))
+        except Exception as exc:  # noqa: BLE001 - stats are best effort
+            print(f"  (database stats unavailable: {tg.describe_error(exc)})")
+    finally:
+        db.close()
+    return 0 if (stats is not None and not stats.errors) else 1
 
 
 def _run_db_init(args: argparse.Namespace) -> int:
@@ -240,6 +322,9 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
 
         if args.command == "collect-history":
             return await _run_collect_history(args, settings, client)
+
+        if args.command == "listen":
+            return await _run_listen(args, settings, client)
 
         return 1
     finally:

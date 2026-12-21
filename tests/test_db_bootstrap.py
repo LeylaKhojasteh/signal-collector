@@ -29,11 +29,14 @@ def test_set_env_value_replaces_and_appends(tmp_path: Path):
 
 def test_schema_has_three_tables_and_unique_constraint():
     schema = "\n".join(SCHEMA_STATEMENTS)
-    for table in ("sources", "messages", "sync_state"):
+    for table in ("sources", "messages", "sync_state", "message_versions", "live_state"):
         assert f"CREATE TABLE IF NOT EXISTS {table}" in schema
-    for column in ("channel_id", "message_id", "text", "published_at", "received_at", "edited_at"):
+    for column in ("channel_id", "message_id", "text", "published_at", "received_at",
+                   "edited_at", "deleted_at", "version", "reason"):
         assert column in schema
     assert "UNIQUE (channel_id, message_id)" in schema
+    assert "UNIQUE (channel_id, message_id, version)" in schema
+    assert "ALTER TABLE messages ADD COLUMN IF NOT EXISTS deleted_at" in schema
 
 
 def test_database_and_collect_settings():

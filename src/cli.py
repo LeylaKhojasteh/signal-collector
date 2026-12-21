@@ -1,4 +1,7 @@
-"""Command line interface for Signal Collector (read-only, never sends messages)."""
+"""Command line interface for Signal Collector (read-only, never sends messages).
+
+All CLI output is plain ASCII English so it renders correctly in Windows cmd/PowerShell.
+"""
 from __future__ import annotations
 
 import argparse
@@ -17,7 +20,7 @@ from src.database.postgres import Database
 
 def _fmt_dt(value: datetime | None) -> str:
     if value is None:
-        return "—"
+        return "-"
     if value.tzinfo is not None:
         return value.strftime("%Y-%m-%d %H:%M UTC")
     return value.strftime("%Y-%m-%d %H:%M")
@@ -33,98 +36,100 @@ def _fmt_bytes(size: int) -> str:
 
 
 def format_probe_result(result: tg.ProbeResult) -> str:
-    """Human readable, Persian report of a probe result (no message content)."""
-    lines = [f"منبع: {result.source}", f"  دسترسی: {'بله ✅' if result.accessible else 'خیر ⛔'}"]
+    """Human readable report of a probe result (no message content)."""
+    lines = [f"Source: {result.source}",
+             f"  Access: {'yes' if result.accessible else 'no'}"]
     if result.accessible:
         count = result.approx_message_count
         if count is None:
-            count_txt = "نامشخص"
+            count_txt = "unknown"
         elif result.count_is_lower_bound:
-            count_txt = f"حداقل {count} (با سقف پیمایش)"
+            count_txt = f">={count} (capped scan)"
         else:
             count_txt = str(count)
-        lines.append(f"  تعداد تقریبی پیام‌ها: {count_txt}")
-        lines.append(f"  جدیدترین پیام: {_fmt_dt(result.newest_message_at)}")
-        lines.append(f"  قدیمی‌ترین پیام: {_fmt_dt(result.oldest_message_at)}")
+        lines.append(f"  Approx messages: {count_txt}")
+        lines.append(f"  Newest message: {_fmt_dt(result.newest_message_at)}")
+        lines.append(f"  Oldest message: {_fmt_dt(result.oldest_message_at)}")
     if result.error:
-        lines.append(f"  خطا: {result.error}")
+        lines.append(f"  Error: {result.error}")
     return "\n".join(lines)
 
 
 def format_collect_result(result: CollectResult) -> str:
-    """Persian summary of one collect-history run (no message content)."""
+    """Summary of one collect-history run (no message content)."""
     lines = [
-        f"منبع: {result.source} | کانال: {result.title or '—'} (id: {result.channel_id or '—'})",
-        f"  وضعیت: {'موفق ✅' if result.status == 'ok' else 'خطا ⛔'} | دریافت: {result.fetched}"
-        f" | ذخیره جدید: {result.inserted} | تکراری/ردشده: {result.skipped_existing}",
-        f"  بازه پیام‌های ذخیره‌شده: {result.oldest_stored_id or '—'}..{result.newest_stored_id or '—'}"
-        f" | ادامه از: {result.resumed_from_id or '—'} | مجموع در دیتابیس: {result.total_in_db}",
-        f"  مدت دریافت: {result.duration_s}s",
+        f"Source: {result.source} | Channel: {result.title or '-'} (id: {result.channel_id or '-'})",
+        f"  Status: {'ok' if result.status == 'ok' else 'error'} | fetched: {result.fetched}"
+        f" | new stored: {result.inserted} | duplicates skipped: {result.skipped_existing}",
+        f"  Message id range: {result.oldest_stored_id or '-'}..{result.newest_stored_id or '-'}"
+        f" | resumed from: {result.resumed_from_id or '-'} | total in db: {result.total_in_db}",
+        f"  Duration: {result.duration_s}s",
     ]
     if result.error:
-        lines.append(f"  خطا: {result.error}")
+        lines.append(f"  Error: {result.error}")
     return "\n".join(lines)
 
 
 def format_db_totals(totals: dict[str, Any]) -> str:
     lines = [
-        f"دیتابیس: {totals['sources']} منبع | {totals['messages']} پیام | "
-        f"{totals['sync_states']} ردیف sync_state | حجم کل: {_fmt_bytes(totals['db_size_bytes'])}"
+        f"Database: {totals['sources']} sources | {totals['messages']} messages | "
+        f"{totals['sync_states']} sync_state rows | total size: {_fmt_bytes(totals['db_size_bytes'])}"
     ]
     table_sizes = totals.get("table_sizes_bytes") or {}
     if table_sizes:
         parts = ", ".join(f"{name}: {_fmt_bytes(size)}" for name, size in sorted(table_sizes.items()))
-        lines.append(f"  حجم جداول: {parts}")
+        lines.append(f"  Table sizes: {parts}")
     return "\n".join(lines)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="signal-collector",
-        description="Signal Collector — Telegram MTProto collector (read-only)",
+        description="Signal Collector - Telegram MTProto collector (read-only)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("login", help="احراز هویت محلی و ساخت سشن مستقل پروژه")
-    sub.add_parser("check", help="بررسی اتصال MTProto و وضعیت سشن")
-    probe = sub.add_parser("probe-history", help="بررسی دسترسی به تاریخچه منابع مجاز")
+    sub.add_parser("login", help="Local interactive Telegram login (creates the project session)")
+    sub.add_parser("check", help="Check MTProto connection and session status")
+    probe = sub.add_parser("probe-history", help="Probe accessible history of allowed sources")
     probe.add_argument("--source", action="append", default=None,
-                       help="منبع (یوزرنیم یا شناسه عددی)؛ قابل تکرار. پیش‌فرض: TELEGRAM_PROBE_SOURCES")
+                       help="Source (username or numeric id); repeatable. Default: TELEGRAM_PROBE_SOURCES")
     init = sub.add_parser(
         "db-init",
-        help="ساخت نقش و دیتابیس اختصاصی پروژه در PostgreSQL (رمز superuser محلی و بدون نمایش خوانده می‌شود)",
+        help="Create the dedicated PostgreSQL role/database and write DATABASE_URL to .env "
+             "(superuser password is prompted locally, never displayed)",
     )
     init.add_argument("--host", default="127.0.0.1")
     init.add_argument("--port", type=int, default=5432)
     init.add_argument("--admin-user", default="postgres")
-    sub.add_parser("db-stats", help="نمایش آمار و حجم دیتابیس")
-    collect = sub.add_parser("collect-history", help="دریافت و ذخیره تاریخچه پیام‌ها در PostgreSQL")
+    sub.add_parser("db-stats", help="Show database counts and sizes")
+    collect = sub.add_parser("collect-history", help="Collect and store message history in PostgreSQL")
     collect.add_argument("--source", action="append", default=None,
-                         help="منبع (یوزرنیم یا شناسه عددی)؛ قابل تکرار. پیش‌فرض: TELEGRAM_PROBE_SOURCES")
+                         help="Source (username or numeric id); repeatable. Default: TELEGRAM_PROBE_SOURCES")
     collect.add_argument("--limit", type=int, default=None,
-                         help="حداکثر تعداد پیام برای هر منبع در این اجرا (پیش‌فرض: COLLECT_HISTORY_LIMIT=1000)")
+                         help="Max messages per source for this run (default: COLLECT_HISTORY_LIMIT=1000)")
     return parser
 
 
 async def _run_collect_history(args: argparse.Namespace, settings: Settings, client: Any) -> int:
     sources: tuple[str | int, ...] = tuple(args.source) if args.source else settings.probe_sources
     if not sources:
-        print("هیچ منبع مجازی تعریف نشده است (TELEGRAM_PROBE_SOURCES یا --source).")
+        print("No allowed sources defined (TELEGRAM_PROBE_SOURCES or --source).")
         return 4
     limit = args.limit if args.limit is not None else settings.collect_history_limit
     if limit <= 0:
-        print("--limit باید بزرگ‌تر از صفر باشد.")
+        print("--limit must be greater than zero.")
         return 2
     try:
         dsn = settings.require_database_url()
     except ConfigError as exc:
-        print(f"خطای تنظیمات: {exc}")
+        print(f"Config error: {exc}")
         return 2
     db = Database(dsn)
     try:
         db.connect()
         db.ensure_schema()
     except Exception as exc:  # noqa: BLE001 - report DB connection errors cleanly
-        print(f"خطای اتصال به PostgreSQL: {tg.describe_error(exc)}")
+        print(f"PostgreSQL connection error: {tg.describe_error(exc)}")
         return 2
     results: list[CollectResult] = []
     try:
@@ -137,35 +142,35 @@ async def _run_collect_history(args: argparse.Namespace, settings: Settings, cli
         try:
             print(format_db_totals(db.totals()))
         except Exception as exc:  # noqa: BLE001 - stats are best effort
-            print(f"  (آمار دیتابیس در دسترس نبود: {tg.describe_error(exc)})")
+            print(f"  (database stats unavailable: {tg.describe_error(exc)})")
     finally:
         db.close()
     return 0 if all(r.status == "ok" for r in results) else 1
 
 
 def _run_db_init(args: argparse.Namespace) -> int:
-    print("ساخت نقش و دیتابیس اختصاصی Signal Collector (رمز superuser محلی، بدون نمایش خوانده می‌شود)")
-    admin_user = input(f"نام کاربر superuser [پیش‌فرض: {args.admin_user}]: ").strip() or args.admin_user
+    print("Signal Collector dedicated role/database setup (superuser password is read locally, never displayed)")
+    admin_user = input(f"Superuser name [{args.admin_user}]: ").strip() or args.admin_user
     try:
-        admin_password = getpass.getpass(f"رمز کاربر {admin_user}: ")
+        admin_password = getpass.getpass(f"Password for {admin_user}: ")
     except (EOFError, KeyboardInterrupt):
-        print("لغو شد.")
+        print("Cancelled.")
         return 130
     if not admin_password:
-        print("رمزی وارد نشد؛ لغو شد.")
+        print("No password entered; cancelled.")
         return 2
     try:
         result = db_bootstrap.init_project_database(
             host=args.host, port=args.port, admin_user=admin_user, admin_password=admin_password
         )
     except Exception as exc:  # noqa: BLE001 - clean failure message
-        print(f"خطا در آماده‌سازی دیتابیس: {tg.describe_error(exc)}")
+        print(f"Database setup failed: {tg.describe_error(exc)}")
         return 2
-    print(f"  نقش «{result.role_name}»: {'ایجاد شد ✅' if result.role_created else 'از قبل وجود داشت؛ رمز آن چرخش شد ✅'}")
-    print(f"  دیتابیس «{result.database_name}» روی {result.host}:{result.port}: "
-          f"{'ایجاد شد ✅' if result.database_created else 'از قبل وجود داشت ✅'}")
-    print("  جداول sources / messages / sync_state: آماده ✅")
-    print("  DATABASE_URL در .env پروژه ذخیره شد (مقدار نمایش داده نمی‌شود) ✅")
+    print(f"  Role '{result.role_name}': {'created' if result.role_created else 'existed already; password rotated'}")
+    print(f"  Database '{result.database_name}' on {result.host}:{result.port}: "
+          f"{'created' if result.database_created else 'existed already'}")
+    print("  Tables sources / messages / sync_state: ready")
+    print("  DATABASE_URL saved to project .env (value not shown)")
     return 0
 
 
@@ -173,7 +178,7 @@ def _run_db_stats(settings: Settings) -> int:
     try:
         dsn = settings.require_database_url()
     except ConfigError as exc:
-        print(f"خطای تنظیمات: {exc}")
+        print(f"Config error: {exc}")
         return 2
     db = Database(dsn)
     try:
@@ -183,11 +188,11 @@ def _run_db_stats(settings: Settings) -> int:
         for src in db.list_sources():
             stats = db.message_stats(src["channel_id"])
             name = f"@{src['username']}" if src["username"] else str(src["channel_id"])
-            print(f"  {name} (id {src['channel_id']}): {stats['count']} پیام"
-                  f" | پیام‌ها: {stats['min_message_id']}..{stats['max_message_id']}"
-                  f" | بازه: {_fmt_dt(stats['min_published_at'])} → {_fmt_dt(stats['max_published_at'])}")
+            print(f"  {name} (id {src['channel_id']}): {stats['count']} messages"
+                  f" | ids: {stats['min_message_id']}..{stats['max_message_id']}"
+                  f" | range: {_fmt_dt(stats['min_published_at'])} -> {_fmt_dt(stats['max_published_at'])}")
     except Exception as exc:  # noqa: BLE001
-        print(f"خطای اتصال به PostgreSQL: {tg.describe_error(exc)}")
+        print(f"PostgreSQL connection error: {tg.describe_error(exc)}")
         return 2
     finally:
         db.close()
@@ -199,34 +204,34 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     try:
         await client.connect()
     except Exception as exc:  # noqa: BLE001 - report connection failure cleanly
-        print(f"خطا در اتصال به تلگرام: {tg.describe_error(exc)}")
+        print(f"Telegram connection error: {tg.describe_error(exc)}")
         return 2
     try:
         status = await tg.connection_status(client)
         if args.command == "login":
             me = await tg.interactive_login(client, settings.phone)
-            print("احراز هویت موفق ✅")
+            print("Login successful")
             if me is not None:
-                print(f"  اکانت: {getattr(me, 'username', None) or getattr(me, 'first_name', '')}"
-                      f" (id: {getattr(me, 'id', '—')})")
-            print(f"  سشن: {settings.session_path.name}")
+                print(f"  Account: {getattr(me, 'username', None) or getattr(me, 'first_name', '')}"
+                      f" (id: {getattr(me, 'id', '-')})")
+            print(f"  Session: {settings.session_path.name}")
             return 0
 
         if not status["authorized"]:
-            print("اتصال برقرار شد، اما سشن هنوز احراز هویت نشده است.")
-            print("ابتدا این فرمان را اجرا کن:  python -m src.cli login")
+            print("Connected, but the session is not authorized yet.")
+            print("Run this command first:  python -m src.cli login")
             return 3
 
         if args.command == "check":
-            print("اتصال MTProto: برقرار ✅")
-            print("سشن: احراز هویت‌شده ✅")
-            print(f"  اکانت: {status['username'] or '—'} (id: {status['user_id'] or '—'})")
+            print("MTProto connection: OK")
+            print("Session: authorized")
+            print(f"  Account: {status['username'] or '-'} (id: {status['user_id'] or '-'})")
             return 0
 
         if args.command == "probe-history":
             sources: tuple[str | int, ...] = tuple(args.source) if args.source else settings.probe_sources
             if not sources:
-                print("هیچ منبع مجازی تعریف نشده است (TELEGRAM_PROBE_SOURCES یا --source).")
+                print("No allowed sources defined (TELEGRAM_PROBE_SOURCES or --source).")
                 return 4
             results = await tg.probe_sources(client, sources, settings)
             for result in results:
@@ -249,14 +254,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         settings = Settings.from_env()
     except ConfigError as exc:
-        print(f"خطای تنظیمات: {exc}")
+        print(f"Config error: {exc}")
         return 2
     if args.command == "db-stats":
         return _run_db_stats(settings)
     try:
         return asyncio.run(_run(args, settings))
     except KeyboardInterrupt:
-        print("لغو شد.")
+        print("Cancelled.")
         return 130
 
 

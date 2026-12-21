@@ -35,7 +35,7 @@ def describe_error(exc: BaseException) -> str:
     name = type(exc).__name__
     if isinstance(exc, FloodWaitError):
         seconds = getattr(exc, "seconds", None)
-        return f"FloodWaitError: باید {seconds} ثانیه صبر شود"
+        return f"FloodWaitError: wait {seconds}s required"
     text = str(exc).replace("\n", " ").strip()
     if len(text) > 160:
         text = text[:157] + "..."
@@ -77,16 +77,16 @@ async def connection_status(client: TelegramClient) -> dict[str, Any]:
 async def interactive_login(client: TelegramClient, phone: str) -> Any:
     """Local interactive login (code / 2FA password are read from stdin, never printed)."""
     if not phone:
-        phone = input("شماره تلفن بین‌المللی (مثلاً +98912...): ").strip()
+        phone = input("International phone number (e.g. +98912...): ").strip()
     await client.connect()
     if await client.is_user_authorized():
         return await client.get_me()
     sent = await client.send_code_request(phone)
-    code = input("کد ورود تلگرام: ").strip()
+    code = input("Telegram login code: ").strip()
     try:
         await client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash)
     except SessionPasswordNeededError:
-        password = getpass.getpass("رمز تأیید دومرحله‌ای: ")
+        password = getpass.getpass("Two-step verification password: ")
         await client.sign_in(password=password)
     return await client.get_me()
 

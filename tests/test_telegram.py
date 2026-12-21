@@ -184,6 +184,6 @@ def test_cli_format_probe_result_no_content():
     assert "chan" in text and "42" in text and "2026-12-19" in text and "2024-12-05" in text
     assert SECRET_BODY not in text
 
-    bad = tg.ProbeResult(source="chan", accessible=False, error="FloodWaitError: باید 10 ثانیه صبر شود")
+    bad = tg.ProbeResult(source="chan", accessible=False, error="FloodWaitError: wait 10s required")
     text = format_probe_result(bad)
-    assert "خیر" in text and "FloodWaitError" in text
+    assert "Access: no" in text and "FloodWaitError" in text

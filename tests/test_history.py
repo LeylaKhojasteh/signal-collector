@@ -1,0 +1,200 @@
+"""Offline tests for the history backfill collector (fake Telethon client + fake database)."""
+import asyncio
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+from telethon import errors
+
+from src.collectors.history import CollectResult, collect_history
+from src.config import Settings
+from src.database.postgres import SyncState
+
+BASE_ENV = {"TELEGRAM_API_ID": "123456", "TELEGRAM_API_HASH": "test-hash-value"}
+T0 = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+
+
+def make_settings(**overrides) -> Settings:
+    settings = Settings.from_env(environ=dict(BASE_ENV))
+    return replace(settings, **overrides) if overrides else settings
+
+
+def make_msg(mid: int, text: str = "", edit_date=None):
+    return SimpleNamespace(id=mid, text=text, date=T0 - timedelta(hours=mid), edit_date=edit_date)
+
+
+class FakeDB:
+    def __init__(self):
+        self.sources = {}
+        self.messages = {}
+        self.states = {}
+        self.commits = 0
+        self.rollbacks = 0
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+    def upsert_source(self, channel_id, username=None, title=None):
+        self.sources[channel_id] = {"username": username, "title": title}
+
+    def get_sync_state(self, channel_id):
+        st = self.states.get(channel_id)
+        if st is None:
+            return None
+        return SyncState(channel_id=channel_id, **st)
+
+    def update_sync_state(self, channel_id, *, oldest_collected_id, newest_collected_id,
+                          total_collected, status, last_error=None, synced_at=None):
+        self.states[channel_id] = dict(
+            oldest_collected_id=oldest_collected_id, newest_collected_id=newest_collected_id,
+            total_collected=total_collected, last_synced_at=synced_at, status=status, last_error=last_error)
+
+    def insert_messages(self, rows):
+        inserted = 0
+        for row in rows:
+            key = (row.channel_id, row.message_id)
+            if key not in self.messages:
+                self.messages[key] = row
+                inserted += 1
+        return inserted
+
+    def message_stats(self, channel_id):
+        rows = [r for (cid, _mid), r in self.messages.items() if cid == channel_id]
+        ids = [r.message_id for r in rows]
+        return {"count": len(rows), "min_message_id": min(ids) if ids else None,
+                "max_message_id": max(ids) if ids else None,
+                "min_published_at": None, "max_published_at": None}
+
+
+class FakeHistoryClient:
+    def __init__(self, messages, *, channel_id=111, username="testchan", title="Test Channel",
+                 entity_error=None, fail_after=None, fail_exc=None, ignore_offset=False):
+        self.messages = list(messages)
+        self.channel_id = channel_id
+        self.username = username
+        self.title = title
+        self.entity_error = entity_error
+        self.fail_after = fail_after
+        self.fail_exc = fail_exc
+        self.ignore_offset = ignore_offset
+        self.last_offset_id = None
+        self.last_limit = None
+
+    async def get_entity(self, source):
+        if self.entity_error is not None:
+            raise self.entity_error
+        return SimpleNamespace(id=self.channel_id, username=self.username, title=self.title)
+
+    def iter_messages(self, entity, limit=None, offset_id=0):
+        self.last_offset_id = offset_id
+        self.last_limit = limit
+        return self._iter(limit=limit, offset_id=offset_id)
+
+    async def _iter(self, limit=None, offset_id=0):
+        items = [m for m in self.messages if m.id < offset_id] if (offset_id and not self.ignore_offset) else list(self.messages)
+        yielded = 0
+        for msg in items:
+            if limit is not None and yielded >= limit:
+                return
+            if self.fail_after is not None and yielded >= self.fail_after:
+                raise self.fail_exc
+            yielded += 1
+            yield msg
+
+
+def test_collect_history_stores_all_fields_and_commits():
+    msgs = [make_msg(5, "hello", edit_date=T0), make_msg(4, ""), make_msg(3, "x"), make_msg(2, "y"), make_msg(1, "z")]
+    db = FakeDB()
+    settings = make_settings(collect_batch_size=2)
+    res = asyncio.run(collect_history(FakeHistoryClient(msgs), db, "@testchan", limit=10, settings=settings))
+    assert isinstance(res, CollectResult)
+    assert res.status == "ok" and res.error is None
+    assert (res.fetched, res.inserted, res.skipped_existing, res.total_in_db) == (5, 5, 0, 5)
+    assert (res.oldest_stored_id, res.newest_stored_id) == (1, 5)
+    assert res.channel_id == 111 and res.title == "Test Channel"
+    assert db.sources == {111: {"username": "testchan", "title": "Test Channel"}}
+    row = db.messages[(111, 5)]
+    assert row.text == "hello" and row.published_at == msgs[0].date and row.edited_at == T0
+    assert row.received_at is not None and row.received_at.tzinfo is not None
+    assert db.messages[(111, 4)].text is None  # empty text stored as NULL
+    assert db.states[111]["status"] == "ok"
+    assert db.states[111]["oldest_collected_id"] == 1
+    assert db.states[111]["total_collected"] == 5
+    assert db.commits >= 4  # source upsert + 2 batch commits + final commit
+    assert db.rollbacks == 0
+
+
+def test_collect_history_resumes_from_oldest_and_skips_duplicates():
+    db = FakeDB()
+    # pretend a previous run stored newest messages 5 and 4
+    db.messages[(111, 5)] = SimpleNamespace(message_id=5)
+    db.messages[(111, 4)] = SimpleNamespace(message_id=4)
+    db.states[111] = dict(oldest_collected_id=4, newest_collected_id=5, total_collected=2,
+                          last_synced_at=None, status="ok", last_error=None)
+    # server returns 4 again (duplicate) plus older 3,2,1
+    client = FakeHistoryClient([make_msg(4), make_msg(3), make_msg(2), make_msg(1)], ignore_offset=True)
+    res = asyncio.run(collect_history(client, db, "@testchan", limit=10, settings=make_settings()))
+    assert client.last_offset_id == 4
+    assert res.resumed_from_id == 4
+    assert res.fetched == 4 and res.inserted == 3 and res.skipped_existing == 1
+    assert res.total_in_db == 5
+    assert res.oldest_stored_id == 1 and res.newest_stored_id == 5
+    assert db.states[111]["status"] == "ok"
+
+
+def test_collect_history_continues_after_connection_drop():
+    msgs = [make_msg(i) for i in range(6, 0, -1)]
+    db = FakeDB()
+    settings = make_settings(collect_batch_size=2)
+    failing = FakeHistoryClient(msgs, fail_after=2, fail_exc=ConnectionError("connection lost"))
+    first = asyncio.run(collect_history(failing, db, "@testchan", limit=10, settings=settings))
+    assert first.status == "error"
+    assert "ConnectionError" in (first.error or "")
+    assert first.inserted == 2
+    assert db.states[111]["status"] == "error"
+    assert db.states[111]["oldest_collected_id"] == 5  # committed batch 6,5 persisted
+    assert db.states[111]["total_collected"] == 2
+    assert db.rollbacks >= 1
+
+    # reconnect: new client, same db -> resume from oldest stored id (5)
+    resumed_client = FakeHistoryClient([m for m in msgs if m.id < 5])
+    second = asyncio.run(collect_history(resumed_client, db, "@testchan", limit=10, settings=settings))
+    assert resumed_client.last_offset_id == 5
+    assert second.status == "ok"
+    assert second.resumed_from_id == 5
+    assert second.inserted == 4
+    assert second.total_in_db == 6
+    assert db.states[111]["oldest_collected_id"] == 1
+    assert len(db.messages) == 6
+
+
+def test_collect_history_floodwait_reported():
+    client = FakeHistoryClient([make_msg(3)], fail_after=0, fail_exc=errors.FloodWaitError(request=None, capture=7))
+    db = FakeDB()
+    res = asyncio.run(collect_history(client, db, "@testchan", limit=10, settings=make_settings()))
+    assert res.status == "error"
+    assert "FloodWaitError" in (res.error or "") and "7" in (res.error or "")
+    assert db.rollbacks >= 1
+
+
+def test_collect_history_entity_error():
+    client = FakeHistoryClient([], entity_error=errors.UsernameNotOccupiedError(request=None))
+    db = FakeDB()
+    res = asyncio.run(collect_history(client, db, "@ghost", limit=10, settings=make_settings()))
+    assert res.status == "error" and "UsernameNotOccupiedError" in (res.error or "")
+    assert res.channel_id is None
+    assert db.sources == {}
+
+
+def test_collect_history_respects_limit():
+    msgs = [make_msg(i) for i in range(10, 0, -1)]
+    db = FakeDB()
+    client = FakeHistoryClient(msgs)
+    res = asyncio.run(collect_history(client, db, "@testchan", limit=3, settings=make_settings(collect_batch_size=10)))
+    assert client.last_limit == 3
+    assert res.fetched == 3 and res.inserted == 3
+    assert sorted(mid for (_cid, mid) in db.messages) == [8, 9, 10]
+    assert res.oldest_stored_id == 8 and res.newest_stored_id == 10

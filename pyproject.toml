@@ -9,6 +9,7 @@ dependencies = [
     "httpx>=0.29.0",
     "python-dotenv>=1.2.4",
     "python-socks[asyncio]>=2.7.0",
+    "psycopg[binary]>=3.2.0",
 ]
 
 [dependency-groups]

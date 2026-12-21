@@ -79,6 +79,16 @@ class Settings:
     probe_delay_seconds: float = 0.3
     flood_sleep_threshold: int = 30
     request_timeout: int = 15
+    database_url: str = field(default="", repr=False)
+    collect_history_limit: int = 1000
+    collect_batch_size: int = 100
+
+    def require_database_url(self) -> str:
+        if not self.database_url:
+            raise ConfigError(
+                "DATABASE_URL is not set in .env; run `python -m src.cli db-init` first"
+            )
+        return self.database_url
 
     @classmethod
     def from_env(
@@ -118,4 +128,7 @@ class Settings:
             probe_delay_seconds=_env_float(environ, "TELEGRAM_PROBE_DELAY", 0.3),
             flood_sleep_threshold=_env_int(environ, "TELEGRAM_FLOOD_SLEEP_THRESHOLD", 30),
             request_timeout=_env_int(environ, "TELEGRAM_TIMEOUT", 15),
+            database_url=(environ.get("DATABASE_URL") or "").strip(),
+            collect_history_limit=_env_int(environ, "COLLECT_HISTORY_LIMIT", 1000),
+            collect_batch_size=_env_int(environ, "COLLECT_BATCH_SIZE", 100),
         )

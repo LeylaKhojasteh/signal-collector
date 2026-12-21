@@ -6,10 +6,9 @@ from types import SimpleNamespace
 
 from telethon import errors
 
-from src.collectors import live
 from src.collectors.live import (
-    LiveCollector, LiveStats, catch_up_source, check_membership, event_channel_id,
-    process_deleted_messages, process_edited_message, process_new_message,
+    ApiRequestCounter, LiveCollector, LiveStats, check_membership, event_channel_id,
+    process_deleted_messages, process_edited_message, process_new_message, reconcile_source,
     run_live_listen,
 )
 from src.config import ConfigError, Settings
@@ -28,6 +27,10 @@ def make_settings(**overrides) -> Settings:
 def make_msg(mid: int, text: str = "", date=None, edit_date=None):
     return SimpleNamespace(id=mid, text=text, date=date or (NOW - timedelta(seconds=1)),
                            edit_date=edit_date)
+
+
+def marked(cid: int) -> int:
+    return -1000000000000 - cid
 
 
 class FakeLiveDB:
@@ -121,8 +124,9 @@ def test_process_new_message_stores_unicode_and_detects_duplicates():
     assert row["text"] == UNICODE_TEXT  # original Unicode kept
     assert db.versions[(111, 100)][0]["version"] == 1
     assert db.versions[(111, 100)][0]["reason"] == "new"
-    assert db.live_state[111]["last_message_id"] == 100
     assert db.live_state[111]["events_total"] == 1
+    # live events must NOT advance the recovery checkpoint
+    assert db.live_state[111]["last_message_id"] is None
     assert stats.new_messages == 1
     assert 1.4 <= stats.latencies[0] <= 1.6
 
@@ -130,6 +134,11 @@ def test_process_new_message_stores_unicode_and_detects_duplicates():
     assert stats.duplicates_skipped == 1 and stats.new_messages == 1
     assert len(db.versions[(111, 100)]) == 1
     assert db.live_state[111]["events_total"] == 1
+
+    # reconciliation path (advance_checkpoint=True) moves the checkpoint
+    assert process_new_message(db, 111, make_msg(101, "reconciled"), settings=make_settings(),
+                               stats=None, now=NOW, reason="catch_up", advance_checkpoint=True) is True
+    assert db.live_state[111]["last_message_id"] == 101
 
 
 def test_edit_updates_row_and_prunes_previous_version_by_default():
@@ -145,6 +154,7 @@ def test_edit_updates_row_and_prunes_previous_version_by_default():
     assert [v["version"] for v in hist] == [2]  # previous version not retained without authorization
     assert hist[0]["reason"] == "edit"
     assert db.live_state[111]["events_total"] == 2
+    assert db.live_state[111]["last_message_id"] is None
 
 
 def test_edit_keeps_previous_versions_when_authorized():
@@ -181,50 +191,114 @@ def test_deleted_messages_are_marked_and_scoped_to_channel():
     assert db.live_state[222]["events_total"] == 1  # unchanged for other channel
 
 
-class FakeCatchUpClient:
-    def __init__(self, messages_by_call):
-        self.messages_by_call = list(messages_by_call)
+class FakeReconcileClient:
+    """iter_messages returns queued batches; records (min_id, reverse, limit) calls."""
+
+    def __init__(self, batches, *, fail_after=None, fail_exc=None):
+        self.batches = list(batches)
         self.calls = []
+        self.fail_after = fail_after
+        self.fail_exc = fail_exc
 
     def iter_messages(self, entity, min_id=None, reverse=False, limit=None):
-        return self._iter(entity, min_id, reverse, limit)
-
-    async def _iter(self, entity, min_id, reverse, limit):
         self.calls.append({"entity_id": entity.id, "min_id": min_id, "reverse": reverse, "limit": limit})
-        batch = self.messages_by_call.pop(0) if self.messages_by_call else []
+        return self._iter()
+
+    async def _iter(self):
+        batch = self.batches.pop(0) if self.batches else []
+        yielded = 0
         for m in batch:
+            if self.fail_after is not None and yielded >= self.fail_after:
+                raise self.fail_exc
+            yielded += 1
             yield m
 
 
-def test_catch_up_resumes_from_baseline_and_skips_duplicates():
+def test_reconcile_resumes_from_checkpoint_and_dedupes():
     db = FakeLiveDB()
     process_new_message(db, 111, make_msg(10, "existing"), settings=make_settings(), now=NOW)
+    db.live_state[111]["last_message_id"] = 10
     entity = SimpleNamespace(id=111, username="chan", title="Chan")
-    client = FakeCatchUpClient([[make_msg(12, "a"), make_msg(11, "b"), make_msg(10, "dup")], []])
+    client = FakeReconcileClient([[make_msg(11, "a"), make_msg(12, "b"), make_msg(11, "a"), make_msg(10, "existing")], []])
     settings = make_settings(live_catch_up_limit=50)
-    stats = LiveStats(started_at=NOW)
-    recovered = asyncio.run(catch_up_source(client, db, entity, settings=settings, stats=stats))
-    assert recovered == 2
+    stats = LiveStats(started_at=NOW - timedelta(seconds=5))
+    counts = asyncio.run(reconcile_source(client, db, entity, settings=settings, stats=stats,
+                                          session_window=(NOW - timedelta(seconds=5), NOW)))
+    assert counts["new"] == 2 and counts["skipped"] == 2 and counts["last_id"] == 12
     assert client.calls[0] == {"entity_id": 111, "min_id": 10, "reverse": True, "limit": 50}
-    assert db.messages[(111, 12)]["text"] == "a"
+    assert db.messages[(111, 12)]["text"] == "b"
     assert db.versions[(111, 12)][0]["reason"] == "catch_up"
     assert db.live_state[111]["last_message_id"] == 12
     assert db.live_state[111]["caught_up_at"] is not None
-    assert db.live_state[111]["events_total"] == 3  # 1 new + 2 catch-up events
+    assert stats.missed_recovered == 2  # both dated NOW-1s, inside the session window
 
-    recovered2 = asyncio.run(catch_up_source(client, db, entity, settings=settings, stats=stats))
-    assert recovered2 == 0
-    assert client.calls[1]["min_id"] == 12
+    counts2 = asyncio.run(reconcile_source(client, db, entity, settings=settings, stats=stats))
+    assert counts2["new"] == 0 and client.calls[1]["min_id"] == 12
+    assert db.live_state[111]["last_message_id"] == 12
 
 
-def test_catch_up_without_baseline_fetches_latest_bounded():
+def test_reconcile_paginates_until_exhausted():
+    db = FakeLiveDB()
+    process_new_message(db, 111, make_msg(10, "base"), settings=make_settings(), now=NOW)
+    db.live_state[111]["last_message_id"] = 10
+    entity = SimpleNamespace(id=111, username="chan", title="Chan")
+    client = FakeReconcileClient([[make_msg(11, "a"), make_msg(12, "b")], [make_msg(13, "c")]])
+    counts = asyncio.run(reconcile_source(client, db, entity, settings=make_settings(live_catch_up_limit=2)))
+    assert counts["new"] == 3 and counts["pages"] == 2 and counts["last_id"] == 13
+    assert client.calls[0]["min_id"] == 10 and client.calls[1]["min_id"] == 12
+    assert db.live_state[111]["last_message_id"] == 13
+
+
+def test_reconcile_without_baseline_seeds_newest_and_sets_checkpoint():
     db = FakeLiveDB()
     entity = SimpleNamespace(id=333, username=None, title="NoHistory")
-    client = FakeCatchUpClient([[make_msg(3, "a"), make_msg(2, "b"), make_msg(1, "c")]])
-    recovered = asyncio.run(catch_up_source(client, db, entity, settings=make_settings(), stats=None))
-    assert recovered == 3
+    client = FakeReconcileClient([[make_msg(3, "c"), make_msg(2, "b"), make_msg(1, "a")]])
+    counts = asyncio.run(reconcile_source(client, db, entity, settings=make_settings()))
+    assert counts["new"] == 3 and counts["last_id"] == 3
     assert client.calls[0]["min_id"] is None and client.calls[0]["reverse"] is False
     assert client.calls[0]["limit"] == 200
+    assert db.live_state[333]["last_message_id"] == 3
+
+
+def test_reconcile_recovers_edits_but_not_deletions():
+    db = FakeLiveDB()
+    settings = make_settings()
+    process_new_message(db, 111, make_msg(7, "old text"), settings=settings, now=NOW)
+    process_new_message(db, 111, make_msg(8, "same"), settings=settings, now=NOW)
+    process_new_message(db, 111, make_msg(9, "will vanish"), settings=settings, now=NOW)
+    db.live_state[111]["last_message_id"] = 7
+    entity = SimpleNamespace(id=111, username="chan", title="Chan")
+    # server history: msg 7 was edited, 8 unchanged, 9 deleted (absent), 10 new
+    client = FakeReconcileClient([[make_msg(7, "new text", edit_date=NOW), make_msg(8, "same"), make_msg(10, "fresh")]])
+    counts = asyncio.run(reconcile_source(client, db, entity, settings=settings))
+    assert counts["edits"] == 1 and counts["new"] == 1 and counts["skipped"] == 1
+    assert db.messages[(111, 7)]["text"] == "new text"
+    assert [v["version"] for v in db.versions[(111, 7)]] == [2]  # pruned v1
+    assert db.messages[(111, 9)]["deleted_at"] is None  # deletions are not recoverable from history
+    assert db.live_state[111]["last_message_id"] == 10
+
+
+def test_reconcile_interrupted_keeps_last_committed_checkpoint():
+    db = FakeLiveDB()
+    process_new_message(db, 111, make_msg(20, "base"), settings=make_settings(), now=NOW)
+    db.live_state[111]["last_message_id"] = 20
+    entity = SimpleNamespace(id=111, username="chan", title="Chan")
+    client = FakeReconcileClient([[make_msg(21, "a"), make_msg(22, "b"), make_msg(23, "c")]],
+                                 fail_after=2, fail_exc=ConnectionError("connection lost"))
+    raised = False
+    try:
+        asyncio.run(reconcile_source(client, db, entity, settings=make_settings()))
+    except ConnectionError:
+        raised = True
+    assert raised
+    assert (111, 21) in db.messages and (111, 22) in db.messages and (111, 23) not in db.messages
+    assert db.live_state[111]["last_message_id"] == 22  # only processed ids advance the checkpoint
+    assert db.rollbacks >= 1
+    # next pass resumes exactly from 22
+    client2 = FakeReconcileClient([[make_msg(23, "c")]])
+    counts = asyncio.run(reconcile_source(client2, db, entity, settings=make_settings()))
+    assert client2.calls[0]["min_id"] == 22 and counts["new"] == 1
+    assert db.live_state[111]["last_message_id"] == 23
 
 
 def _event(chat_id, *, message=None, deleted_ids=None):
@@ -236,121 +310,187 @@ def test_event_handlers_only_process_allowed_channels():
     printed = []
     entity = SimpleNamespace(id=111, username="allowed", title="Allowed")
     collector = LiveCollector(None, db, make_settings(), {111: entity}, {111: "@allowed"}, print_fn=printed.append)
-    assert event_channel_id(_event(-1000000000111)) == 111
+    assert event_channel_id(_event(marked(111))) == 111
     assert event_channel_id(SimpleNamespace(chat_id=None)) is None
 
-    # allowed channel new message
-    asyncio.run(collector.on_new_message(_event(-1000000000111, message=make_msg(7, UNICODE_TEXT))))
+    asyncio.run(collector.on_new_message(_event(marked(111), message=make_msg(7, UNICODE_TEXT))))
     assert (111, 7) in db.messages and collector.stats.new_messages == 1
     assert collector.stats.ignored_events == 0
+    assert db.live_state[111]["last_message_id"] is None  # live event never advances checkpoint
     assert any("[event] NEW @allowed msg=7" in line for line in printed)
 
     # private chat / other channel -> ignored, nothing stored
-    asyncio.run(collector.on_new_message(_event(-1000000000999, message=make_msg(1, "secret"))))
+    asyncio.run(collector.on_new_message(_event(marked(999), message=make_msg(1, "secret"))))
     asyncio.run(collector.on_new_message(_event(55555, message=make_msg(2, "private"))))
     assert (999, 1) not in db.messages and (55555, 2) not in db.messages
     assert collector.stats.ignored_events == 2
 
     # allowed edit + delete
-    asyncio.run(collector.on_message_edited(_event(-1000000000111, message=make_msg(7, "edited text", edit_date=NOW))))
+    asyncio.run(collector.on_message_edited(_event(marked(111), message=make_msg(7, "edited text", edit_date=NOW))))
     assert db.messages[(111, 7)]["text"] == "edited text"
     assert collector.stats.edited_messages == 1
-    asyncio.run(collector.on_message_deleted(_event(-1000000000111, deleted_ids=[7])))
+    asyncio.run(collector.on_message_deleted(_event(marked(111), deleted_ids=[7])))
     assert db.messages[(111, 7)]["deleted_at"] is not None
     assert collector.stats.deleted_events == 1
 
     # delete event for other channel ignored
-    asyncio.run(collector.on_message_deleted(_event(-1000000000999, deleted_ids=[7])))
+    asyncio.run(collector.on_message_deleted(_event(marked(999), deleted_ids=[7])))
     assert collector.stats.ignored_events == 3
 
-    # message content never appears in printed lines
     joined = "\n".join(printed)
     assert UNICODE_TEXT not in joined and "edited text" not in joined and "secret" not in joined
 
 
 class FakeRunClient:
-    """Fake Telethon client for the listen loop: supports disconnect/reconnect + call."""
+    """Fake Telethon client: native auto-reconnect callback hook, catch_up, reconcile batches."""
 
-    def __init__(self, catch_up_batches):
-        self.connected = True
-        self.connect_calls = 0
+    def __init__(self, batches, *, connected=True, member=False):
+        self.batches = list(batches)
+        self.connected = connected
+        self.member = member
+        self.calls = []          # ordered: ("handler", n) / ("catch_up",) / ("iter", min_id, reverse)
         self.handlers = []
-        self.catch_up_batches = list(catch_up_batches)
-        self.iter_calls = []
+        self._reconnect_callback_orig = self._noop
+
+    async def _noop(self):
+        return None
+
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+
+    def _setup_sender(self):
+        self._sender = SimpleNamespace(_auto_reconnect_callback=self._noop)
 
     def is_connected(self):
         return self.connected
 
     async def connect(self):
-        self.connect_calls += 1
         self.connected = True
+
+    async def catch_up(self):
+        self.calls.append(("catch_up",))
 
     def add_event_handler(self, callback, event_builder):
         self.handlers.append((callback, event_builder))
+        self.calls.append(("handler", len(self.handlers)))
 
     async def __call__(self, request):
+        if self.member:
+            return True
         raise errors.UserNotParticipantError(request=None)
 
-    def iter_messages(self, entity, min_id=None, reverse=False, limit=None):
-        return self._iter(entity, min_id)
+    async def trigger_native_reconnect(self):
+        """Simulates Telethon's sender finishing an automatic reconnection."""
+        await self._sender._auto_reconnect_callback()
 
-    async def _iter(self, entity, min_id):
-        self.iter_calls.append(min_id)
-        batch = self.catch_up_batches.pop(0) if self.catch_up_batches else []
+    def iter_messages(self, entity, min_id=None, reverse=False, limit=None):
+        self.calls.append(("iter", min_id, reverse))
+        return self._iter()
+
+    async def _iter(self):
+        batch = self.batches.pop(0) if self.batches else []
         for m in batch:
             yield m
 
 
-def test_run_loop_detects_disconnect_reconnects_and_recovers():
+class FakeRunClientWithSender(FakeRunClient):
+    def __init__(self, batches, **kw):
+        super().__init__(batches, **kw)
+        self._sender = SimpleNamespace(_auto_reconnect_callback=self._noop)
+
+
+def test_run_loop_native_reconnect_ordering_and_final_reconcile():
     db = FakeLiveDB()
-    process_new_message(db, 111, make_msg(40, "before"), settings=make_settings(), now=NOW)
+    db.messages[(111, 40)] = dict(text="base", published_at=NOW - timedelta(days=1),
+                                  received_at=NOW, edited_at=None, deleted_at=None)
     entity = SimpleNamespace(id=111, username="allowed", title="Allowed")
-    client = FakeRunClient([[make_msg(50, "missed while offline")], []])
+    # startup reconcile (min 40) -> nothing; reconnect reconcile (min 40) -> 45(dup)+50(new);
+    # final reconcile (min 50) -> 60(new)
+    client = FakeRunClientWithSender([[]])
     printed = []
-    settings = make_settings(live_catch_up_interval=0.0)  # disable periodic catch-up for the test
+    settings = make_settings(live_catch_up_interval=0.0)
     collector = LiveCollector(client, db, settings, {111: entity}, {111: "@allowed"}, print_fn=printed.append)
 
     async def scenario():
-        async def dropper():
-            await asyncio.sleep(0.15)
-            client.connected = False
-        asyncio.create_task(dropper())
-        return await collector.run(duration=1.3)
+        async def actor():
+            await asyncio.sleep(0.1)
+            now = datetime.now(timezone.utc)
+            await collector.on_new_message(_event(marked(111), message=make_msg(45, "live one", date=now)))
+            client.batches.extend([[make_msg(45, "live one", date=now), make_msg(50, date=now)],
+                                   [make_msg(60, date=now)]])
+            await asyncio.sleep(0.1)
+            await client.trigger_native_reconnect()
+        asyncio.create_task(actor())
+        return await collector.run(duration=0.7)
 
     stats = asyncio.run(scenario())
-    assert client.handlers and len(client.handlers) == 3
+
+    # handlers registered before the first native catch_up call
+    order = [c[0] for c in client.calls]
+    first_catch = order.index("catch_up")
+    assert order[:first_catch] == ["handler", "handler", "handler"]
+    # native reconnect detected via Telethon's auto_reconnect callback
+    assert stats.reconnects == 1
     assert stats.membership == {"@allowed": "not-member"}
-    assert stats.disconnected_events == 1
-    assert stats.reconnects == 1 and client.connect_calls == 1
-    assert stats.catch_up_runs == 2  # initial + after reconnect
-    assert stats.catch_up_recovered == 1
-    assert db.messages[(111, 50)]["text"] == "missed while offline"
-    assert db.live_state[111]["last_message_id"] == 50
-    assert any("[live] reconnected" in line for line in printed)
+    # live delivery vs reconciliation kept separately
+    assert stats.new_messages == 1
+    assert stats.reconcile_runs == 3  # startup + reconnect + final
+    assert stats.native_catch_up_calls == 3  # startup + reconnect + end
+    assert stats.reconcile_new == 2          # msg 50 and 60 recovered
+    assert stats.reconcile_duplicates == 1   # msg 45 was already stored by the live event
+    assert stats.missed_recovered == 2       # 50 and 60 were published during the session
+    assert "reconcile:reconnect" in printed[-1] or any("[reconcile:reconnect]" in p for p in printed)
+    assert any("[reconcile:final]" in p for p in printed)
+    # after reconnect reconcile the checkpoint is 50; after final it is 60
+    assert db.live_state[111]["last_message_id"] == 60
+    assert (111, 50) in db.messages and (111, 60) in db.messages
+    assert any("[live] native reconnect finished" in p for p in printed)
 
 
-class FakeMemberClient(FakeRunClient):
-    async def __call__(self, request):
-        return True  # pretend member
+class FakeMemberClient(FakeRunClientWithSender):
+    def __init__(self, batches, **kw):
+        super().__init__(batches, member=True, **kw)
 
 
 def test_membership_check_states():
     entity = SimpleNamespace(id=111)
     assert asyncio.run(check_membership(FakeMemberClient([]), entity)) is True
-    assert asyncio.run(check_membership(FakeRunClient([]), entity)) is False
+    assert asyncio.run(check_membership(FakeRunClientWithSender([]), entity)) is False
 
-    class Weird(FakeRunClient):
+    class Weird(FakeRunClientWithSender):
         async def __call__(self, request):
             raise RuntimeError("boom")
 
     assert asyncio.run(check_membership(Weird([]), entity)) is None
 
 
+def test_api_request_counter_counts_calls_by_type():
+    class ReqA:
+        pass
+
+    class ReqB:
+        pass
+
+    class DummyClient:
+        async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
+            return request
+
+    dummy = DummyClient()
+    counter = ApiRequestCounter()
+    counter.install(dummy)
+    assert counter.installed
+    asyncio.run(dummy._call(None, ReqA()))
+    asyncio.run(dummy._call(None, ReqA()))
+    asyncio.run(dummy._call(None, ReqB()))
+    assert counter.count == 3
+    assert counter.by_type == {"ReqA": 2, "ReqB": 1}
+
+
 def test_run_live_listen_resolves_sources_and_reports_resolution_errors():
     db = FakeLiveDB()
     printed = []
 
-    class ResolveClient(FakeRunClient):
+    class ResolveClient(FakeRunClientWithSender):
         async def get_entity(self, source):
             if str(source).startswith("@bad"):
                 raise errors.UsernameNotOccupiedError(request=None)
@@ -362,9 +502,13 @@ def test_run_live_listen_resolves_sources_and_reports_resolution_errors():
     ))
     assert any("resolve @bad" in e for e in stats.errors)
     assert stats.membership == {"@ok": "not-member"}
+    assert stats.native_catch_up_calls >= 1
 
 
 def test_live_settings_parsing_and_bool_validation():
+    default_settings = Settings.from_env(environ=dict(BASE_ENV))
+    assert default_settings.live_catch_up_interval == 0.0  # periodic reconciliation disabled by default
+    assert default_settings.live_keep_previous_versions is False
     env = dict(BASE_ENV, LIVE_LISTEN_SECONDS="90", LIVE_CATCH_UP_LIMIT="40",
                LIVE_CATCH_UP_INTERVAL="5.5", LIVE_KEEP_PREVIOUS_VERSIONS="yes")
     settings = Settings.from_env(environ=env)
@@ -372,7 +516,6 @@ def test_live_settings_parsing_and_bool_validation():
     assert settings.live_catch_up_limit == 40
     assert settings.live_catch_up_interval == 5.5
     assert settings.live_keep_previous_versions is True
-    assert Settings.from_env(environ=dict(BASE_ENV)).live_keep_previous_versions is False
     try:
         Settings.from_env(environ=dict(BASE_ENV, LIVE_KEEP_PREVIOUS_VERSIONS="maybe"))
         raised = False

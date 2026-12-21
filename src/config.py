@@ -95,7 +95,7 @@ class Settings:
     collect_batch_size: int = 100
     live_listen_seconds: int = 60
     live_catch_up_limit: int = 200
-    live_catch_up_interval: float = 20.0
+    live_catch_up_interval: float = 0.0
     live_keep_previous_versions: bool = False
 
     def require_database_url(self) -> str:
@@ -148,6 +148,6 @@ class Settings:
             collect_batch_size=_env_int(environ, "COLLECT_BATCH_SIZE", 100),
             live_listen_seconds=_env_int(environ, "LIVE_LISTEN_SECONDS", 60),
             live_catch_up_limit=_env_int(environ, "LIVE_CATCH_UP_LIMIT", 200),
-            live_catch_up_interval=_env_float(environ, "LIVE_CATCH_UP_INTERVAL", 20.0),
+            live_catch_up_interval=_env_float(environ, "LIVE_CATCH_UP_INTERVAL", 0.0),
             live_keep_previous_versions=_env_bool(environ, "LIVE_KEEP_PREVIOUS_VERSIONS", False),
         )

@@ -42,8 +42,12 @@ def describe_error(exc: BaseException) -> str:
     return f"{name}: {text}" if text else name
 
 
-def build_client(settings: Settings) -> TelegramClient:
-    """Create the project's own Telethon client (never reuses Hermes sessions)."""
+def build_client(settings: Settings, *, catch_up: bool = False) -> TelegramClient:
+    """Create the project's own Telethon client (never reuses Hermes sessions).
+
+    ``catch_up=True`` enables Telethon's native update-state handling (message box +
+    ``updates.getDifference`` via ``client.catch_up()``); used by the live listener.
+    """
     settings.session_path.parent.mkdir(parents=True, exist_ok=True)
     return TelegramClient(
         str(settings.session_path),
@@ -52,6 +56,7 @@ def build_client(settings: Settings) -> TelegramClient:
         proxy=settings.proxy,  # ("socks5", host, port) via python-socks
         flood_sleep_threshold=settings.flood_sleep_threshold,
         timeout=settings.request_timeout,
+        catch_up=catch_up,
     )
 
 

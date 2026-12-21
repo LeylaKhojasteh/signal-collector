@@ -91,19 +91,26 @@ def format_live_summary(stats: tg_live.LiveStats) -> str:
     if stats.ended_at is not None:
         duration = f"{(stats.ended_at - stats.started_at).total_seconds():.1f}s"
     lat = stats.latency_summary()
+    phases = ", ".join(f"{k}={v}" for k, v in sorted(stats.reconcile_phase_recovered.items())) or "none"
+    api_types = ", ".join(f"{k}={v}" for k, v in sorted(stats.api_requests_by_type.items())) or "none"
     lines = [
         f"Live listen summary: duration={duration}",
-        f"  Events: new={stats.new_messages} | edited={stats.edited_messages}"
-        f" | deleted_events={stats.deleted_events} (messages marked deleted={stats.deleted_messages_marked})",
-        f"  Duplicates skipped: {stats.duplicates_skipped} | ignored events (non-allowed chats): {stats.ignored_events}",
-        f"  Catch-up: runs={stats.catch_up_runs} | recovered={stats.catch_up_recovered}"
-        f" | errors={stats.catch_up_errors}",
-        f"  Reconnect: disconnects={stats.disconnected_events} | reconnects={stats.reconnects}"
-        f" | recovered_after_reconnect=see catch-up recovered",
-        (f"  Receive latency (new events): count=0 (no new events)"
+        f"  Live delivery: new={stats.new_messages} | edited={stats.edited_messages}"
+        f" | deleted_events={stats.deleted_events} (marked={stats.deleted_messages_marked})"
+        f" | live_duplicates={stats.duplicates_skipped} | ignored_non_allowed={stats.ignored_events}",
+        (f"  Live receive latency: count=0 (no live new events)"
          if lat["count"] == 0 else
-         f"  Receive latency (new events): count={lat['count']} min={lat['min_s']}s"
+         f"  Live receive latency: count={lat['count']} min={lat['min_s']}s"
          f" avg={lat['avg_s']}s max={lat['max_s']}s"),
+        f"  History reconciliation: runs={stats.reconcile_runs} | new={stats.reconcile_new}"
+        f" | edits={stats.reconcile_edits} | duplicates={stats.reconcile_duplicates}"
+        f" | errors={stats.reconcile_errors} | by_phase({phases})",
+        f"  Missed during session recovered by reconciliation: {stats.missed_recovered}",
+        f"  Native catch_up calls: {stats.native_catch_up_calls} | reconnects={stats.reconnects}"
+        f" | inactive_connection_seen={stats.disconnected_events}",
+        f"  API requests: total={stats.api_requests_total} | reconcile={stats.api_requests_reconcile}"
+        f" | by_type({api_types})",
+        "  Reconciliation covers existing messages/edits only; deletions are not recoverable via history.",
     ]
     if stats.membership:
         lines.append("  Membership: " + ", ".join(f"{k}={v}" for k, v in sorted(stats.membership.items())))
@@ -282,7 +289,7 @@ def _run_db_stats(settings: Settings) -> int:
 
 
 async def _run(args: argparse.Namespace, settings: Settings) -> int:
-    client = tg.build_client(settings)
+    client = tg.build_client(settings, catch_up=(args.command == "listen"))
     try:
         await client.connect()
     except Exception as exc:  # noqa: BLE001 - report connection failure cleanly

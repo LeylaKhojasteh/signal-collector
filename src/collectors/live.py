@@ -1,18 +1,22 @@
 """Live collector: NewMessage / MessageEdited / MessageDeleted for allowed sources only.
 
-Design notes
-- Only events whose resolved channel id is in the allowed set are processed; all
-  other chats (private chats, groups, other channels) are ignored and counted.
-- Message text keeps its original Unicode in PostgreSQL; only CLI/log lines are
-  plain ASCII English and never include message content.
-- On edit the latest authorized version is recorded in ``message_versions`` and
-  the ``messages`` row is updated. Older versions are pruned unless the user
-  explicitly authorized retention via ``LIVE_KEEP_PREVIOUS_VERSIONS=1``.
-- Deletion marks ``messages.deleted_at`` (no content is removed).
-- History backfill state lives in ``sync_state``; live listening state lives
-  separately in ``live_state``.
-- After a connection loss the listener reconnects and catches up on messages
-  whose id is newer than the last stored/live id (bounded by LIVE_CATCH_UP_LIMIT).
+Library-first design (Telethon 1.46):
+- Native update synchronization stays enabled: ``client.catch_up()`` (UpdatesTooLong ->
+  ``updates.getDifference`` via the Telethon message box) is the native update-recovery
+  mechanism. ``build_client(..., catch_up=True)`` lets Telethon persist/load update state.
+- Native automatic reconnection is handled by Telethon's sender. We only observe the
+  ``auto_reconnect_callback`` hook to know when a reconnect finished, then trigger
+  native ``client.catch_up()`` and a history reconciliation pass.
+- History reconciliation (``reconcile_source``) is our own safety net layered on the
+  existing database layer: it scans existing messages with id > checkpoint in ascending
+  order, deduplicates through the UNIQUE (channel_id, message_id) constraint, recovers
+  missed new messages and best-effort edits. It cannot recover deletions (noted).
+- Handlers are registered BEFORE ``client.catch_up()`` is called.
+- Recovery checkpoint (``live_state.last_message_id``) is advanced ONLY by history
+  reconciliation (per processed message in ascending order, committed immediately), never
+  by individual live events; concurrent live events therefore cannot skip a gap.
+- Periodic reconciliation is configurable (``LIVE_CATCH_UP_INTERVAL``) and disabled by
+  default (0); reconciliation still runs at startup, after reconnect and at the end.
 """
 from __future__ import annotations
 
@@ -31,23 +35,38 @@ from src.config import Settings
 from src.database.postgres import MessageRow
 
 MAX_LATENCY_SAMPLES = 5000
+TICK_SECONDS = 0.25
+MAX_RECONCILE_PAGES = 100
 
 
 @dataclass
 class LiveStats:
     started_at: datetime
     ended_at: datetime | None = None
+    # --- live delivery (events via handlers) ---
     new_messages: int = 0
     edited_messages: int = 0
     deleted_events: int = 0
     deleted_messages_marked: int = 0
     duplicates_skipped: int = 0
     ignored_events: int = 0
-    catch_up_runs: int = 0
-    catch_up_recovered: int = 0
-    catch_up_errors: int = 0
+    # --- history reconciliation ---
+    reconcile_runs: int = 0
+    reconcile_new: int = 0
+    reconcile_edits: int = 0
+    reconcile_duplicates: int = 0
+    reconcile_errors: int = 0
+    reconcile_phase_recovered: dict[str, int] = field(default_factory=dict)
+    missed_recovered: int = 0
+    # --- connection / native catch_up ---
+    native_catch_up_calls: int = 0
     reconnects: int = 0
     disconnected_events: int = 0
+    # --- API requests ---
+    api_requests_total: int = 0
+    api_requests_reconcile: int = 0
+    api_requests_by_type: dict[str, int] = field(default_factory=dict)
+    # --- misc ---
     errors: list[str] = field(default_factory=list)
     latencies: list[float] = field(default_factory=list)
     membership: dict[str, str] = field(default_factory=dict)
@@ -68,11 +87,44 @@ class LiveStats:
         }
 
 
+class ApiRequestCounter:
+    """Counts outgoing API requests (Telethon ``client._call``) by request type."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.by_type: dict[str, int] = {}
+        self.installed = False
+
+    def install(self, client: Any) -> None:
+        if self.installed:
+            return
+        original = getattr(client, "_call", None)
+        if original is None:
+            return
+        counter = self
+
+        async def counted(sender: Any, request: Any, ordered: bool = False, flood_sleep_threshold: Any = None) -> Any:
+            name = type(request).__name__
+            counter.count += 1
+            counter.by_type[name] = counter.by_type.get(name, 0) + 1
+            return await original(sender, request, ordered=ordered, flood_sleep_threshold=flood_sleep_threshold)
+
+        try:
+            client._call = counted
+            self.installed = True
+        except Exception:  # noqa: BLE001 - counting is best effort
+            pass
+
+
 def _message_text(msg: Any) -> str | None:
     text = getattr(msg, "text", None)
     if isinstance(text, str) and text != "":
         return text
     return None
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def event_channel_id(event: Any) -> int | None:
@@ -91,7 +143,7 @@ def _touch_live_state(
     db: Any,
     channel_id: int,
     *,
-    message_id: int | None = None,
+    checkpoint_id: int | None = None,
     event_at: datetime | None = None,
     now: datetime | None = None,
     add_events: int = 0,
@@ -99,11 +151,12 @@ def _touch_live_state(
     status: str = "ok",
     last_error: str | None = None,
 ) -> None:
-    now = now or datetime.now(timezone.utc)
+    """Update live_state. ``checkpoint_id`` moves the recovery checkpoint (reconcile only)."""
+    now = now or _utcnow()
     state = db.get_live_state(channel_id)
     prev_last = state.last_message_id if state is not None else None
-    if message_id is not None:
-        last = int(message_id) if prev_last is None else max(int(prev_last), int(message_id))
+    if checkpoint_id is not None:
+        last = int(checkpoint_id) if prev_last is None else max(int(prev_last), int(checkpoint_id))
     else:
         last = prev_last
     prev_event = state.last_event_at if state is not None else None
@@ -153,9 +206,15 @@ def process_new_message(
     stats: LiveStats | None = None,
     now: datetime | None = None,
     reason: str = "new",
+    advance_checkpoint: bool = False,
 ) -> bool:
-    """Store a new message (deduplicated) + version row. Returns True if inserted."""
-    now = now or datetime.now(timezone.utc)
+    """Store a new message (deduplicated) + version row. Returns True if inserted.
+
+    Live events call this with ``advance_checkpoint=False`` so they never move the
+    recovery checkpoint; reconciliation passes ``advance_checkpoint=True`` because it
+    scans message ids strictly in ascending order.
+    """
+    now = now or _utcnow()
     mid = int(msg.id)
     row = MessageRow(
         channel_id=channel_id,
@@ -165,18 +224,19 @@ def process_new_message(
         received_at=now,
         edited_at=getattr(msg, "edit_date", None),
     )
+    checkpoint = mid if advance_checkpoint else None
     inserted = db.insert_message(row)
     if not inserted:
         if stats is not None:
             stats.duplicates_skipped += 1
-        _touch_live_state(db, channel_id, message_id=mid, event_at=None, now=now, add_events=0)
+        _touch_live_state(db, channel_id, checkpoint_id=checkpoint, event_at=None, now=now, add_events=0)
         db.commit()
         return False
     db.add_message_version(
         channel_id, mid, text=row.text, published_at=row.published_at,
         edited_at=row.edited_at, reason=reason, recorded_at=now,
     )
-    _touch_live_state(db, channel_id, message_id=mid, event_at=now, now=now, add_events=1)
+    _touch_live_state(db, channel_id, checkpoint_id=checkpoint, event_at=now, now=now, add_events=1)
     db.commit()
     if stats is not None and reason == "new":
         stats.new_messages += 1
@@ -198,12 +258,14 @@ def process_edited_message(
     stats: LiveStats | None = None,
     now: datetime | None = None,
     reason: str = "edit",
+    advance_checkpoint: bool = False,
 ) -> int:
     """Update message content, record the new authorized version and prune old ones if not allowed."""
-    now = now or datetime.now(timezone.utc)
+    now = now or _utcnow()
     mid = int(msg.id)
     text = _message_text(msg)
     edited_at = getattr(msg, "edit_date", None) or now
+    checkpoint = mid if advance_checkpoint else None
     existing = db.get_message(channel_id, mid)
     if existing is None:
         db.insert_message(
@@ -220,7 +282,7 @@ def process_edited_message(
     )
     if not settings.live_keep_previous_versions:
         db.prune_message_versions(channel_id, mid, keep_from_version=version)
-    _touch_live_state(db, channel_id, message_id=mid, event_at=now, now=now, add_events=1)
+    _touch_live_state(db, channel_id, checkpoint_id=checkpoint, event_at=now, now=now, add_events=1)
     db.commit()
     if stats is not None:
         stats.edited_messages += 1
@@ -236,12 +298,12 @@ def process_deleted_messages(
     now: datetime | None = None,
 ) -> int:
     """Mark messages as deleted (deleted_at). Returns how many stored rows were marked."""
-    now = now or datetime.now(timezone.utc)
+    now = now or _utcnow()
     ids = [int(i) for i in deleted_ids]
     if not ids:
         return 0
     marked = db.mark_messages_deleted(channel_id, ids, deleted_at=now)
-    _touch_live_state(db, channel_id, message_id=None, event_at=now, now=now, add_events=len(ids))
+    _touch_live_state(db, channel_id, checkpoint_id=None, event_at=now, now=now, add_events=len(ids))
     db.commit()
     if stats is not None:
         stats.deleted_events += 1
@@ -249,7 +311,7 @@ def process_deleted_messages(
     return marked
 
 
-async def catch_up_source(
+async def reconcile_source(
     client: Any,
     db: Any,
     entity: Any,
@@ -257,37 +319,106 @@ async def catch_up_source(
     settings: Settings,
     stats: LiveStats | None = None,
     limit: int | None = None,
-) -> int:
-    """Fetch messages newer than the last stored/live message id for one source."""
+    session_window: tuple[datetime, datetime] | None = None,
+) -> dict[str, Any]:
+    """Reconcile stored history with the server for one source (ascending pages).
+
+    Starts from the recovery checkpoint (``live_state.last_message_id``) or, if absent,
+    from the newest stored message id (falling back to the newest ``limit`` messages when
+    the channel has nothing stored). New messages are inserted, edits on already stored
+    messages are applied best-effort, duplicates are skipped. The checkpoint is advanced
+    per processed message and committed immediately, so an interrupted pass resumes
+    exactly where it stopped. Deletions cannot be recovered from history.
+    """
     channel_id = int(entity.id)
     state = db.get_live_state(channel_id)
-    baseline: int | None = None
     if state is not None and state.last_message_id is not None:
-        baseline = state.last_message_id
+        baseline: int | None = state.last_message_id
     else:
         baseline = db.message_stats(channel_id)["max_message_id"]
     cap = int(limit or settings.live_catch_up_limit)
-    recovered = 0
+    counts: dict[str, Any] = {
+        "new": 0, "edits": 0, "skipped": 0, "processed": 0,
+        "pages": 0, "last_id": baseline, "truncated": False,
+    }
+    current = baseline
     try:
-        if baseline:
-            iterator = client.iter_messages(entity, min_id=baseline, reverse=True, limit=cap)
+        if baseline is None:
+            # Nothing stored yet: seed with the newest messages (newest first, then checkpoint).
+            scanned: list[Any] = [m async for m in client.iter_messages(entity, limit=cap)]
+            scanned.sort(key=lambda m: int(m.id))
+            pages_iter: list[list[Any]] = [scanned] if scanned else []
         else:
-            iterator = client.iter_messages(entity, limit=cap)
-        async for msg in iterator:
-            if process_new_message(
-                db, channel_id, msg, settings=settings, stats=stats,
-                now=datetime.now(timezone.utc), reason="catch_up",
-            ):
-                recovered += 1
+            pages_iter = None  # type: ignore[assignment]
+
+        async def handle_message(msg: Any, now: datetime) -> None:
+            nonlocal current
+            mid = int(msg.id)
+            existing = db.get_message(channel_id, mid)
+            if existing is None:
+                inserted = process_new_message(
+                    db, channel_id, msg, settings=settings, stats=None, now=now,
+                    reason="catch_up", advance_checkpoint=True,
+                )
+                if inserted:
+                    counts["new"] += 1
+                    if session_window is not None and stats is not None:
+                        pub = getattr(msg, "date", None)
+                        if pub is not None and session_window[0] <= pub <= session_window[1]:
+                            stats.missed_recovered += 1
+                    counts["last_id"] = mid if counts["last_id"] is None else max(int(counts["last_id"]), mid)
+                else:
+                    counts["skipped"] += 1
+            else:
+                new_text = _message_text(msg)
+                new_edit = getattr(msg, "edit_date", None)
+                old_edit = existing.get("edited_at")
+                changed = (new_text != existing.get("text")) or (
+                    new_edit is not None and (old_edit is None or new_edit > old_edit)
+                )
+                if changed:
+                    process_edited_message(
+                        db, channel_id, msg, settings=settings, stats=None, now=now,
+                        reason="reconcile_edit", advance_checkpoint=True,
+                    )
+                    counts["edits"] += 1
+                else:
+                    _touch_live_state(db, channel_id, checkpoint_id=mid, event_at=None, now=now, add_events=0)
+                    db.commit()
+                    counts["skipped"] += 1
+                counts["last_id"] = mid if counts["last_id"] is None else max(int(counts["last_id"]), mid)
+            counts["processed"] += 1
+            if current is None or mid > current:
+                current = mid
+
+        if pages_iter is not None:
+            counts["pages"] = 1 if pages_iter else 0
+            for page in pages_iter:
+                for msg in page:
+                    await handle_message(msg, _utcnow())
+        else:
+            while True:
+                if counts["pages"] >= MAX_RECONCILE_PAGES:
+                    counts["truncated"] = True
+                    break
+                counts["pages"] += 1
+                got = 0
+                async for msg in client.iter_messages(
+                    entity, min_id=current if current else None, reverse=True, limit=cap
+                ):
+                    got += 1
+                    await handle_message(msg, _utcnow())
+                if got < cap:
+                    break
         _touch_live_state(
-            db, channel_id, message_id=baseline, event_at=None,
-            now=datetime.now(timezone.utc), add_events=0, caught_up=True,
+            db, channel_id, checkpoint_id=counts["last_id"], event_at=None,
+            now=_utcnow(), add_events=0, caught_up=True,
         )
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return recovered
+    return counts
 
 
 async def check_membership(client: Any, entity: Any) -> bool | None:
@@ -302,7 +433,7 @@ async def check_membership(client: Any, entity: Any) -> bool | None:
 
 
 class LiveCollector:
-    """Registers Telethon event handlers and runs the listen loop with reconnect/catch-up."""
+    """Registers handlers, enables native update recovery and reconciles history."""
 
     def __init__(
         self,
@@ -312,6 +443,7 @@ class LiveCollector:
         entities: dict[int, Any],
         labels: dict[int, str] | None = None,
         print_fn: Any = print,
+        api_counter: ApiRequestCounter | None = None,
     ) -> None:
         self.client = client
         self.db = db
@@ -320,8 +452,32 @@ class LiveCollector:
         self.labels: dict[int, str] = labels or {cid: str(cid) for cid in self.entities}
         self.print_fn = print_fn
         self.allowed = set(self.entities)
-        self.stats = LiveStats(started_at=datetime.now(timezone.utc))
+        self.stats = LiveStats(started_at=_utcnow())
+        self.api = api_counter or ApiRequestCounter()
+        self.api.install(client)
         self._handlers_registered = False
+        self._reconnected = asyncio.Event()
+        self._install_reconnect_hook()
+
+    def _install_reconnect_hook(self) -> None:
+        """Observe Telethon's native auto-reconnect callback (read-only wrapping)."""
+        sender = getattr(self.client, "_sender", None)
+        if sender is None:
+            return
+        original = getattr(sender, "_auto_reconnect_callback", None)
+
+        async def wrapped() -> None:
+            try:
+                if original is not None:
+                    await original()
+            except Exception as exc:  # noqa: BLE001
+                self.stats.errors.append(f"native reconnect callback: {describe_error(exc)}")
+            self._reconnected.set()
+
+        try:
+            sender._auto_reconnect_callback = wrapped
+        except Exception:  # noqa: BLE001 - best effort
+            pass
 
     def _label(self, channel_id: int) -> str:
         return self.labels.get(channel_id, f"channel:{channel_id}")
@@ -343,11 +499,12 @@ class LiveCollector:
         if channel_id not in self.allowed:
             self.stats.ignored_events += 1
             return
-        now = datetime.now(timezone.utc)
+        now = _utcnow()
         msg = event.message
         try:
             inserted = process_new_message(
-                self.db, channel_id, msg, settings=self.settings, stats=self.stats, now=now, reason="new",
+                self.db, channel_id, msg, settings=self.settings, stats=self.stats, now=now,
+                reason="new", advance_checkpoint=False,
             )
             if inserted:
                 pub = getattr(msg, "date", None)
@@ -363,11 +520,12 @@ class LiveCollector:
         if channel_id not in self.allowed:
             self.stats.ignored_events += 1
             return
-        now = datetime.now(timezone.utc)
+        now = _utcnow()
         msg = event.message
         try:
             version = process_edited_message(
                 self.db, channel_id, msg, settings=self.settings, stats=self.stats, now=now,
+                reason="edit", advance_checkpoint=False,
             )
             self.print_fn(f"[event] EDIT {self._label(channel_id)} msg={msg.id} version={version}")
         except Exception as exc:  # noqa: BLE001
@@ -378,13 +536,11 @@ class LiveCollector:
         if channel_id not in self.allowed:
             self.stats.ignored_events += 1
             return
-        now = datetime.now(timezone.utc)
+        now = _utcnow()
         ids = list(getattr(event, "deleted_ids", []) or [])
         try:
             marked = process_deleted_messages(self.db, channel_id, ids, stats=self.stats, now=now)
-            self.print_fn(
-                f"[event] DELETE {self._label(channel_id)} count={len(ids)} marked={marked}"
-            )
+            self.print_fn(f"[event] DELETE {self._label(channel_id)} count={len(ids)} marked={marked}")
         except Exception as exc:  # noqa: BLE001
             self._record_error(channel_id, "delete", exc)
 
@@ -404,57 +560,114 @@ class LiveCollector:
             self.stats.membership[label] = status
             self.print_fn(f"[member] {label}: {status}")
 
-    async def catch_up_all(self) -> int:
-        total = 0
+    async def native_catch_up(self) -> None:
+        """Ask Telethon to fetch missed updates natively (updates.getDifference)."""
+        catch_up_fn = getattr(self.client, "catch_up", None)
+        if catch_up_fn is None:
+            return
+        try:
+            await catch_up_fn()
+            self.stats.native_catch_up_calls += 1
+        except Exception as exc:  # noqa: BLE001
+            self.stats.errors.append(f"native catch_up: {describe_error(exc)}")
+
+    async def reconcile_all(self, phase: str) -> int:
+        window = (self.stats.started_at, self.stats.ended_at or _utcnow())
+        total_new = 0
         for channel_id, entity in self.entities.items():
             label = self._label(channel_id)
+            before = self.api.count
+            counts: dict[str, Any] | None = None
             try:
-                recovered = await catch_up_source(
-                    self.client, self.db, entity, settings=self.settings, stats=self.stats,
+                counts = await reconcile_source(
+                    self.client, self.db, entity, settings=self.settings,
+                    stats=self.stats, session_window=window,
                 )
             except Exception as exc:  # noqa: BLE001
-                self.stats.catch_up_errors += 1
-                self._record_error(channel_id, "catch-up", exc)
-                recovered = 0
-            self.stats.catch_up_runs += 1
-            total += recovered
-            self.print_fn(f"[catch-up] {label}: recovered={recovered}")
-        self.stats.catch_up_recovered += total
-        return total
+                self.stats.reconcile_errors += 1
+                self._record_error(channel_id, f"reconcile({phase})", exc)
+            finally:
+                self.stats.api_requests_reconcile += max(0, self.api.count - before)
+            self.stats.reconcile_runs += 1
+            if counts is not None:
+                self.stats.reconcile_new += counts["new"]
+                self.stats.reconcile_edits += counts["edits"]
+                self.stats.reconcile_duplicates += counts["skipped"]
+                self.stats.reconcile_phase_recovered[phase] = (
+                    self.stats.reconcile_phase_recovered.get(phase, 0) + counts["new"]
+                )
+                total_new += counts["new"]
+                self.print_fn(
+                    f"[reconcile:{phase}] {label}: new={counts['new']} edits={counts['edits']}"
+                    f" skipped={counts['skipped']} pages={counts['pages']}"
+                    f" last_id={counts['last_id']} truncated={counts['truncated']}"
+                    f" api={max(0, self.api.count - before)}"
+                )
+        return total_new
 
     async def run(self, duration: float) -> LiveStats:
         """Listen for ``duration`` seconds (0 or negative = until cancelled)."""
+        # Handlers MUST be registered before catch_up() so recovered updates dispatch to them.
         self.register_handlers()
         await self.check_memberships()
-        await self.catch_up_all()
+        await self.native_catch_up()
+        await self.reconcile_all("startup")
+
         deadline = (time.monotonic() + duration) if duration and duration > 0 else None
-        last_catch = time.monotonic()
+        last_periodic = time.monotonic()
         while True:
             if deadline is not None and time.monotonic() >= deadline:
                 break
-            remaining = (deadline - time.monotonic()) if deadline is not None else 1.0
-            await asyncio.sleep(max(0.05, min(1.0, remaining)))
+            remaining = (deadline - time.monotonic()) if deadline is not None else TICK_SECONDS
+            wait = max(0.05, min(TICK_SECONDS, remaining if remaining is not None else TICK_SECONDS))
+            try:
+                await asyncio.wait_for(self._reconnected.wait(), timeout=wait)
+            except asyncio.TimeoutError:
+                pass
+            else:
+                self._reconnected.clear()
+                self.stats.reconnects += 1
+                self.print_fn("[live] native reconnect finished; native catch_up + reconcile...")
+                await self.native_catch_up()
+                await self.reconcile_all("reconnect")
+                last_periodic = time.monotonic()
+
             if not self.client.is_connected():
                 self.stats.disconnected_events += 1
-                self.print_fn("[live] connection lost; waiting for reconnect...")
+                self.print_fn("[live] connection not active; waiting for connection...")
+                reconnected = False
                 while deadline is None or time.monotonic() < deadline:
-                    try:
-                        await self.client.connect()
-                    except Exception as exc:  # noqa: BLE001
-                        self.stats.errors.append(f"reconnect: {describe_error(exc)}")
-                        await asyncio.sleep(2.0)
-                        continue
                     if self.client.is_connected():
+                        reconnected = True
                         break
-                if self.client.is_connected():
+                    try:
+                        await asyncio.wait_for(self._reconnected.wait(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        pass
+                    else:
+                        self._reconnected.clear()
+                        if self.client.is_connected():
+                            reconnected = True
+                            break
+                if reconnected:
                     self.stats.reconnects += 1
-                    self.print_fn("[live] reconnected; running catch-up...")
-                    await self.catch_up_all()
-                    last_catch = time.monotonic()
-            if self.settings.live_catch_up_interval > 0 and time.monotonic() - last_catch >= self.settings.live_catch_up_interval:
-                await self.catch_up_all()
-                last_catch = time.monotonic()
-        self.stats.ended_at = datetime.now(timezone.utc)
+                    self.print_fn("[live] connection restored; native catch_up + reconcile...")
+                    await self.native_catch_up()
+                    await self.reconcile_all("reconnect")
+                    last_periodic = time.monotonic()
+
+            interval = self.settings.live_catch_up_interval
+            if interval > 0 and (time.monotonic() - last_periodic) >= interval:
+                self.print_fn("[live] periodic reconcile...")
+                await self.reconcile_all("periodic")
+                last_periodic = time.monotonic()
+
+        self.stats.ended_at = _utcnow()
+        await self.native_catch_up()
+        await self.reconcile_all("final")
+        self.stats.ended_at = _utcnow()
+        self.stats.api_requests_total = self.api.count
+        self.stats.api_requests_by_type = dict(self.api.by_type)
         return self.stats
 
 
@@ -486,4 +699,7 @@ async def run_live_listen(
     for err in resolve_errors:
         print_fn(f"[error] {err}")
     db.ensure_schema()
-    return await collector.run(duration)
+    stats = await collector.run(duration)
+    stats.api_requests_total = collector.api.count
+    stats.api_requests_by_type = dict(collector.api.by_type)
+    return stats

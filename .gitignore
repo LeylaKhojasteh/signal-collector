@@ -193,3 +193,5 @@ cython_debug/
 .venv/
 __pycache__/
 *.pyc
+# Local Telegram sessions directory
+sessions/

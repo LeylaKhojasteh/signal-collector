@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 
-from .models import ExtractedSignal, ParseResult, Target
+from .models import ExtractedResult, ExtractedSignal, ParseResult, Target
 from .normalize import normalize_text
 
 _SYMBOL_BLACKLIST = {
@@ -196,26 +196,40 @@ def _trim_entry_segment(segment: str) -> tuple[str, bool]:
     return " ".join(kept), saw_number
 
 
+_STABLE_BASES = {"USDT", "USDC", "USD", "BUSD", "DAI", "FDUSD", "TUSD", "PERP"}
+
+
+def _clean_symbol(raw: str, *, allow_phrase_words: bool = False) -> str | None:
+    sym = raw.upper()
+    if sym.endswith("USDT") and len(sym) > 4:
+        sym = sym[:-4]
+    if not sym or sym.isdigit() or sym in _STABLE_BASES:
+        return None
+    if not allow_phrase_words and sym in _SYMBOL_BLACKLIST:
+        return None
+    return sym
+
+
 def _extract_symbol(text: str) -> str | None:
+    # An explicit BASE/QUOTE pair is the strongest evidence, so a coin whose
+    # name is also an English word (for example POWER/USDT) is kept here.
+    for match in _PAIR_RE.finditer(text):
+        sym = _clean_symbol(match.group(1), allow_phrase_words=True)
+        if sym:
+            return sym
     explicit = _EXPLICIT_SYMBOL_RE.search(text)
     if explicit:
-        sym = explicit.group(1).upper()
-        if sym not in _SYMBOL_BLACKLIST:
-            return sym[:-4] if sym.endswith("USDT") and len(sym) > 4 else sym
-    for pattern in (_PAIR_RE, _TAG_RE):
-        for match in pattern.finditer(text):
-            sym = match.group(1).upper()
-            if sym in _SYMBOL_BLACKLIST or sym.isdigit():
-                continue
-            if sym.endswith("USDT") and len(sym) > 4:
-                sym = sym[:-4]
-            if sym and sym not in _SYMBOL_BLACKLIST:
-                return sym
+        sym = _clean_symbol(explicit.group(1))
+        if sym:
+            return sym
+    for match in _TAG_RE.finditer(text):
+        sym = _clean_symbol(match.group(1))
+        if sym:
+            return sym
     for match in _BEFORE_SIDE_RE.finditer(text):
-        sym = match.group(1).upper()
-        if sym in _SYMBOL_BLACKLIST or sym.isdigit():
-            continue
-        return sym
+        sym = _clean_symbol(match.group(1))
+        if sym:
+            return sym
     return None
 
 
@@ -293,7 +307,7 @@ def _extract_entry(text: str) -> tuple[str, list[float], str | None] | None:
     numbered = _numbered_entries(text)
     if len(numbered) >= 2:
         return "STAGED", numbered, _collapse("; ".join(p for p in note_parts if p))
-    has_market = bool(re.search(r"(?i)по\s*рынку|\bmarket\b|market\s*price|قیمت\s*بازار|بازار", raw_seg))
+    has_market = bool(re.search(r"(?i)по\s*рынку|\bmarket\b|market\s*price|\binstant\b|قیمت\s*بازار|بازار", raw_seg))
     entries = _unique(_numbers_from(trimmed))
     if has_market:
         if re.search(r"(?i)\bmarket\b", raw_seg):
@@ -361,6 +375,81 @@ def _extract_leverage(text: str) -> str | None:
     return re.sub(r"\s+", "", match.group(1)).replace("Х", "x").replace("х", "x").lower()
 
 
+_ALL_TARGETS_RE = re.compile(
+    r"(?i)(?:all\s+(?:targets?|tps?)\s*(?:achieved|hit|reached|done|completed)|"
+    r"همه\s*اهداف\s*(?:تحقق|فعال|لمس|زد|تاچ)|تمامی\s*اهداف\s*(?:تحقق|فعال|لمس|زد|تاچ))"
+)
+_TP_HIT_RES = (
+    re.compile(r"(?i)take[\s\-]*profit\s*target\s*#?\s*(\d+)"),
+    re.compile(r"(?i)\btp\s*#?\s*(\d+)\s*(?:hit|reached|achieved|done|✅|✔)"),
+    re.compile(r"(?i)\btarget\s*#?\s*(\d+)\s*(?:hit|reached|achieved|done|✅|✔)"),
+    re.compile(r"(?i)تاچ\s*شد\s*تارگت\s*#?\s*(\d+)"),
+    re.compile(r"(?i)تارگت\s*#?\s*(\d+)\s*(?:✅|تاچ|لمس|فعال|زد)"),
+)
+_PLAIN_TP_HIT_RE = re.compile(r"(?i)(?:\btp\s*(?:hit|reached)|(?:target|تارگت)\s*تاچ\s*شد|تارگت\s*لمس\s*شد)")
+_SL_HIT_RE = re.compile(
+    r"(?i)(?:stop[\s\-]*loss\s*hit|stop\s*target\s*hit|\bstopped\s*out\b|\bsl\s*hit\b|"
+    r"پوزیشن\s*استاپ\s*خورد|حد\s*ضرر\s*خورد|استاپ\s*خورد)"
+)
+_PNL_RE = re.compile(
+    r"(?i)(profit|loss|سود|ضرر)\s*(?:\([^)]*\))?\s*[:：]\s*(-?\d+(?:\.\d+)?)\s*%"
+)
+_DURATION_RE = re.compile(r"(?i)(?:period|در)\s*:\s*([^\n⏰]{1,40})")
+
+
+def _extract_result(text: str) -> ExtractedResult | None:
+    """Recognize outcome posts such as 'Take-Profit target 1' or 'Stop loss hit'."""
+    event: str | None = None
+    target_number: int | None = None
+
+    if _ALL_TARGETS_RE.search(text):
+        event = "ALL_TARGETS"
+    else:
+        for pattern in _TP_HIT_RES:
+            m = pattern.search(text)
+            if m:
+                event = "TP_HIT"
+                target_number = int(m.group(1))
+                break
+        if event is None and _PLAIN_TP_HIT_RE.search(text):
+            event = "TP_HIT"
+    if event is None and _SL_HIT_RE.search(text):
+        event = "SL_HIT"
+    if event is None:
+        return None
+
+    pnl: float | None = None
+    pnl_match = _PNL_RE.search(text)
+    if pnl_match:
+        value = float(pnl_match.group(2))
+        keyword = pnl_match.group(1).lower()
+        if keyword in {"loss", "ضرر"}:
+            value = -abs(value)
+        elif keyword in {"profit", "سود"}:
+            value = abs(value)
+        pnl = value
+
+    duration: str | None = None
+    duration_match = _DURATION_RE.search(text)
+    if duration_match:
+        duration = _collapse(duration_match.group(1), limit=40)
+
+    symbol = _extract_symbol(text)
+    confidence = 1.0
+    if not symbol:
+        confidence -= 0.2
+    if event == "TP_HIT" and target_number is None:
+        confidence -= 0.1
+    return ExtractedResult(
+        symbol=symbol,
+        event=event,
+        target_number=target_number,
+        pnl_percent=pnl,
+        duration_text=duration,
+        confidence=round(max(0.0, confidence), 2),
+    )
+
+
 def _classify_body(text: str) -> str:
     upper = text.upper()
     if re.search(r"(?i)(target\s*hit|tp\d*\s*hit|hit\s+tp|closed\s+(?:in\s+)?profit|"
@@ -414,6 +503,10 @@ def parse_signal(text: str) -> ParseResult:
     normalized = normalize_text(text)
     if not normalized:
         return ParseResult("NON_SIGNAL", None, ("empty_message",))
+
+    result = _extract_result(normalized)
+    if result is not None:
+        return ParseResult("RESULT", None, (), result=result)
 
     symbol = _extract_symbol(normalized)
     side = _extract_side(normalized)

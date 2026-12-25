@@ -41,14 +41,31 @@ class ExtractedSignal:
 
 
 @dataclass(frozen=True)
+class ExtractedResult:
+    """Outcome reported by a channel about an earlier signal (not a new signal)."""
+
+    symbol: str | None
+    event: str  # "TP_HIT", "ALL_TARGETS", "SL_HIT"
+    target_number: int | None
+    pnl_percent: float | None  # profit positive, loss negative, as stated by the channel
+    duration_text: str | None
+    confidence: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class ParseResult:
-    message_type: str  # "SIGNAL", "INCOMPLETE", "NON_SIGNAL"
+    message_type: str  # "SIGNAL", "RESULT", "INCOMPLETE", "NON_SIGNAL"
     signal: ExtractedSignal | None
     reasons: tuple[str, ...]
+    result: ExtractedResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "message_type": self.message_type,
             "signal": self.signal.to_dict() if self.signal else None,
+            "result": self.result.to_dict() if self.result else None,
             "reasons": list(self.reasons),
         }

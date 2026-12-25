@@ -90,13 +90,99 @@ def test_market_commentary_and_result_updates_are_not_signals():
     assert parse_signal(commentary).message_type == "NON_SIGNAL"
 
     update = "TP1 hit on ETH long, move stop to entry"
-    result = parse_signal(update)
-    assert result.message_type == "NON_SIGNAL"
-    assert result.signal is None
+    update_result = parse_signal(update)
+    assert update_result.message_type == "RESULT"
+    assert update_result.signal is None
+    assert update_result.result is not None
+    assert update_result.result.event == "TP_HIT"
+    assert update_result.result.target_number == 1
+    assert update_result.result.symbol == "ETH"
 
     empty = parse_signal("   ")
     assert empty.message_type == "NON_SIGNAL"
     assert empty.reasons == ("empty_message",)
+
+
+def test_take_profit_result_with_profit_and_duration():
+    result = parse_signal(
+        "#NEAR/USDT Take-Profit target 1 ✅ Profit: 73.7327% 📈 Period: 18 hr 55 min ⏰"
+    )
+    assert result.message_type == "RESULT"
+    assert result.signal is None
+    assert result.result is not None
+    assert result.result.symbol == "NEAR"
+    assert result.result.event == "TP_HIT"
+    assert result.result.target_number == 1
+    assert result.result.pnl_percent == 73.7327
+    assert result.result.duration_text == "18 hr 55 min"
+    assert result.result.confidence == 1.0
+
+
+def test_stop_loss_result_is_negative_pnl():
+    result = parse_signal("#BTC/USDT Stop Target Hit ⛔ Loss: 5.5014% 📉")
+    assert result.message_type == "RESULT"
+    assert result.result is not None
+    assert result.result.symbol == "BTC"
+    assert result.result.event == "SL_HIT"
+    assert result.result.target_number is None
+    assert result.result.pnl_percent == -5.5014
+
+    plain = parse_signal("Stop loss hit ❌ On to the next setup.")
+    assert plain.message_type == "RESULT"
+    assert plain.result is not None
+    assert plain.result.event == "SL_HIT"
+    assert plain.result.symbol is None
+    assert plain.result.confidence == 0.8
+
+
+def test_persian_result_messages():
+    tp = parse_signal("#APE/USDT تاچ شد تارگت 3 ✅ سود: 36.7589% 📈 در: 3 ساعت 6 دقیقه ⏰")
+    assert tp.message_type == "RESULT"
+    assert tp.result is not None
+    assert tp.result.symbol == "APE"
+    assert tp.result.event == "TP_HIT"
+    assert tp.result.target_number == 3
+    assert tp.result.pnl_percent == 36.7589
+    assert tp.result.duration_text == "3 ساعت 6 دقیقه"
+
+    sl = parse_signal("#SUIUSDT 📌 شماره سیگنال #1984 ❌ حد ضرر خورد 💲 قیمت حد ضرر: 0.5964 📉 ضرر (بازده اهرمی سیگنال): -20.44%")
+    assert sl.message_type == "RESULT"
+    assert sl.result is not None
+    assert sl.result.symbol == "SUI"
+    assert sl.result.event == "SL_HIT"
+    assert sl.result.pnl_percent == -20.44
+
+    all_tp = parse_signal("#BCH/USDT All targets achieved 😎 سود: 72.7656% 📈 در: 1 day 15 ساعت ⏰")
+    assert all_tp.message_type == "RESULT"
+    assert all_tp.result is not None
+    assert all_tp.result.event == "ALL_TARGETS"
+    assert all_tp.result.pnl_percent == 72.7656
+
+
+def test_pair_symbol_keeps_coin_names_that_are_english_words():
+    result = parse_signal(
+        "🟢Buy/Long- POWER/USDT (Highly Risk) Scalping Trade (CROSS) Entry Point 0.1167- 0.098 "
+        "⚠️ Leverage - 5x to 20x 🎯 Targets ⛳️ Tp 1 👉 0.1180 Tp 2 👉 0.120 Tp 3 👉 0.1259 "
+        "🚨 Stop Loss- 👉 0.097 💰 Recommend to trade maximum 3% of total funds."
+    )
+    assert result.message_type == "SIGNAL"
+    assert result.signal is not None
+    assert result.signal.symbol == "POWER"
+    assert result.signal.side == "LONG"
+    assert result.signal.entry_type == "ZONE"
+    assert set(result.signal.entries) == {0.1167, 0.098}
+    assert result.signal.stop_loss == 0.097
+    assert [t.value for t in result.signal.targets][:2] == [0.118, 0.12]
+
+
+def test_instant_entry_is_market_entry():
+    result = parse_signal("$PEPE LONG ALERT Entry : instant ✅ TP: 0.0041370 ++ SL: 0.0036878 (-5.7%)")
+    assert result.message_type == "SIGNAL"
+    assert result.signal is not None
+    assert result.signal.symbol == "PEPE"
+    assert result.signal.entry_type == "MARKET"
+    assert result.signal.stop_loss == 0.0036878
+    assert [t.value for t in result.signal.targets] == [0.004137]
 
 
 def test_missing_stop_is_incomplete_not_signal():

@@ -1,0 +1,494 @@
+"""Deterministic, rule-based extraction of trading signals from message text.
+
+The parser works on a normalized copy of the message. Numeric values always come
+from the message itself; no value is inferred or synthesized.
+"""
+from __future__ import annotations
+
+import re
+from collections import Counter
+
+from .models import ExtractedSignal, ParseResult, Target
+from .normalize import normalize_text
+
+_SYMBOL_BLACKLIST = {
+    "FREE", "SIGNAL", "SIGNALS", "VIP", "FUTURE", "FUTURES", "SPOT", "LONG", "SHORT",
+    "BUY", "SELL", "TP", "TP1", "TP2", "TP3", "TP4", "TP5", "TP6", "SL", "ENTRY",
+    "TARGET", "TARGETS", "STOP", "LOSS", "LEVERAGE", "CROSS", "ISOLATED", "NEW",
+    "ALERT", "UPDATE", "RESULT", "PROFIT", "RISK", "TRADE", "TRADING", "CRYPTO",
+    "MARKET", "NEWS", "USDT", "USD", "USDC", "COIN", "BINGX", "BYBIT", "BINANCE",
+    "OKX", "BITGET", "MEXC", "KUCOIN", "TAKE", "LIMIT", "ZONE", "RANGE",
+    "DAY", "DAILY", "SCALP", "SCALPING", "SWING", "LONGTERM", "SHORTTERM",
+    "POWER", "STRONG", "SETUP", "ALERT", "SIGNAL", "UPDATE", "PROFIT", "TARGET",
+}
+
+_NUMBER_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)(?![\w.])")
+
+_ENTRY_LABEL_RE = re.compile(
+    r"(?i)(?:"
+    r"entry\s*(?:price|zone|point|targets?|range|now|area)?"
+    r"|enter\s*(?:at|now)?"
+    r"|buy\s+at"
+    r"|نقطه\s*ورود|نقاط\s*ورود|محدوده\s*ورود|قیمت\s*ورود|\bورود\b"
+    r"|точка\s*входа|цена\s*входа|\bвход\b"
+    r")\s*(?:(?:#?\d+)\s*(?=[:：\)\-–(])\s*)?[:：=\-]?\s*"
+)
+_DIRECT_ENTRY_RE = re.compile(r"(?i)\b(?:long|short|buy|sell)\b\s*[=:]\s*(?=\d)")
+
+_ENTRY_END_RE = re.compile(
+    r"(?i)(?:[\n]|🎯|✅|🛑|📌|📈|📉|💰|🔖|⚠️|⛔|➖{2,}|={2,}|"
+    r"\b(?:targets?|take[\s\-]*profits?|tp\d*|stop[\s\-]*loss|stoploss|\bsl\b|\bstop\b|"
+    r"leverage|lev\b|margin|risk|current\s*ask|"
+    r"تارگت|هدف|حد\s*سود|حد\s*ضرر|استاپ|اهرم|حجم|ریسک|قیمت\s*فعلی|"
+    r"тейк|цел|стоп|плечо|депозит|марафон|фиксируем)\b)"
+)
+
+_STOP_LABEL_RE = re.compile(
+    r"(?i)(?:stop\s*targets?|stop[\s\-]*loss|stoploss|\bstop\b|\bsl\b|"
+    r"حد\s*ضرر|حدضرر|استاپ(?:\s*لاس)?|стоп[\s\-]*лосс|стоп)"
+    r"\s*(?:(?:\d+)\s*(?=[:：\)\-–(])\s*)?[:：=\-]?\s*"
+)
+_STOP_END_RE = re.compile(
+    r"(?i)(?:[\n]|✅|🛑|🎯|📌|💰|⚠️|⛔|➖{2,}|={2,}|"
+    r"\b(?:leverage|lev\b|margin|risk|targets?|take[\s\-]*profits?|tp\d*|entry|"
+    r"تارگت|هدف|حد\s*سود|اهرم|حجم|ریسک|ورود|тейк|цел|плечо|вход|фиксируем)\b)"
+)
+
+_TARGET_LABEL_RE = re.compile(
+    r"(?i)(?:take[\s\-]*profit(?:s|\s*targets?)?|profit\s*targets?|targets?|tp(?:\s*\d+)?(?![\d.])|"
+    r"تارگت|اهداف|هدف(?:\s*سود)?|حد\s*سود|نقاط\s*برداشت|"
+    r"тейк(?:и)?|цел(?:и|ь))\s*(?:(?:\d+)\s*(?=[:：\)\-–(])\s*)?[:：=\-]?\s*"
+)
+_TARGET_END_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:stop[\s\-]*loss|stoploss|\bstop\b|\bsl\b|leverage|lev\b|margin|risk|"
+    r"manage(?:ment)?|note|not\s+financial|contact|partner|join|vip|signal\s+score|"
+    r"حد\s*ضرر|استاپ|اهرم|ریسک|حجم|مدیریت|عضو|لینک|کانال|"
+    r"стоп|плечо|депозит|марафон|R\s*:\s*R|\brr\b)\b"
+    r"|➖{3,}|={3,}|—{2,}|@[A-Za-z0-9_]{3,}|📌|⚠️|⛔|🛑|🔴"
+    r")"
+)
+_TARGET_MARKERS_RE = re.compile(
+    r"(?i)(?:take[\s\-]*profit(?:s)?|profit\s*targets?|targets?|tp\s*\d+|"
+    r"تارگت|هدف|тейк\w*|цел\w*)\s*(?:#?\d+)?\s*[:：=\-]?"
+)
+_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+
+_SIDE_PRIORITY_RE = re.compile(
+    r"(?i)(?:signal\s*type|direction|side|position|جهت(?:\s*معامله)?|نوع\s*معامله|"
+    r"направление|тип)\s*[:：\-]?\s*([^\n]{0,45})"
+)
+_SIDE_PAIR_RE = re.compile(
+    r"(?i)(?:buy|sell)\s*\(\s*(long|short)\s*\)|(long|short)\s*\(\s*(buy|sell)\s*\)"
+)
+_SIDE_TOKEN_RE = re.compile(
+    r"(?i)(?<![A-Za-zА-Яа-я])(?:long|short|buy|sell|لانگ|شورت|خرید|فروش|лонг|шорт|покупка|продажа)(?![A-Za-zА-Яа-я])"
+)
+
+_EXPLICIT_SYMBOL_RE = re.compile(
+    r"(?i)(?:coin|asset|token|pair|symbol|نماد|ارز|توکن|جفت|монета)\s*[:：]?\s*\$?#?([A-Za-z0-9]{2,15})"
+    r"(?:\s*[/\-]\s*(?:USDT|USD|USDC|BTC|ETH))?"
+)
+_PAIR_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9]{2,15})\s*[/\-]\s*(?:USDT|USD|USDC|BTC|ETH)\b"
+)
+_TAG_RE = re.compile(r"(?<![A-Za-z0-9])[#$]([A-Za-z][A-Za-z0-9]{1,14})(?:USDT)?\b")
+_BEFORE_SIDE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,14})\s*(?:[-–—:]|\s)\s*"
+    r"(?:long|short|buy|sell)\b"
+)
+_LEVERAGE_RE = re.compile(
+    r"(?i)(?:leverage|lev|اهرم|плечо)\s*[:\-]?\s*[^\n]{0,30}?"
+    r"(\d+(?:\.\d+)?(?:\s*-\s*\d+(?:\.\d+)?)?\s*[xX×Х])"
+)
+_LEVERAGE_FALLBACK_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(\d+(?:\.\d+)?(?:\s*-\s*\d+(?:\.\d+)?)?\s*[xX×Х])(?![A-Za-z0-9])"
+)
+
+_ENTRY_ALLOWED_WORDS = {
+    "to", "or", "and", "at", "now", "market", "entry", "limit", "approx", "around",
+    "range", "zone", "price", "buy", "sell", "long", "short", "set", "order",
+    "martingale", "with", "the", "on", "by", "via", "ref", "reference",
+    "تا", "یا", "با", "بازار", "ورود", "قیمت", "محدوده", "حوالی", "تقریبا",
+    "по", "рынку", "на", "и", "вход", "цена",
+}
+_CONDITION_RE = re.compile(
+    r"(?i)(\(?\s*(?:or|if|after|only\s+if|once|when|در\s*صورت|اگر|وقتی|بعد\s*از|в\s*случае|если)\b[^)\n]{0,100})"
+)
+
+
+def _collapse(text: str | None, limit: int = 180) -> str | None:
+    if not text:
+        return None
+    cleaned = re.sub(r"\s+", " ", text).strip(" -–—:|,،")
+    if not cleaned:
+        return None
+    return cleaned[:limit]
+
+
+def _numbers_from(
+    text: str,
+    *,
+    allow_percent: bool = False,
+    strip_markers: bool = True,
+) -> list[float]:
+    seg = text
+    if strip_markers:
+        seg = re.sub(r"(?i)\b(?:entry|вход|ورود)\s*#?\d+\b", " ", seg)
+        seg = re.sub(r"(?i)\b(?:tp|target|take\s*profit|stop\s*loss|sl)\s*\d+\b", " ", seg)
+        seg = re.sub(r"(?i)\b(?:t[еe]йк\w*|цел\w*)\s*\d+\b", " ", seg)
+        seg = re.sub(r"(?<![\d.])\d{1,2}\s*[:：]\s*", " ", seg)
+        seg = re.sub(r"(?<![\d.])\d{1,2}\s*\)\s*", " ", seg)
+        seg = re.sub(r"(?i)\b(?:tp|target|take\s*profit|stop\s*loss|sl)\s*[:：=\-]?\s*", " ", seg)
+        seg = re.sub(r"(?i)\b(?:t[еe]йк\w*|цел\w*)\s*[:：=\-]?\s*", " ", seg)
+    values: list[float] = []
+    for m in _NUMBER_RE.finditer(seg):
+        raw = m.group(1)
+        tail = seg[m.end():m.end() + 4].lstrip()
+        before = seg[max(0, m.start() - 2):m.start()]
+        if tail.startswith("%"):
+            if allow_percent:
+                values.append(float(raw))
+            continue
+        if tail[:1] in {"x", "X", "×", "Х", "х"}:
+            continue
+        if re.match(r"(?i)^percent\b", tail):
+            continue
+        value = float(raw)
+        if value <= 0:
+            continue
+        values.append(value)
+    return values
+
+
+def _unique(values: list[float]) -> list[float]:
+    seen: set[float] = set()
+    out: list[float] = []
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            out.append(value)
+    return out
+
+
+def _segment(text: str, start: int, end_re: re.Pattern[str], limit: int) -> str:
+    tail = text[start:start + limit]
+    match = end_re.search(tail)
+    if match:
+        tail = tail[:match.start()]
+    return tail
+
+
+def _trim_entry_segment(segment: str) -> tuple[str, bool]:
+    tokens = re.findall(r"\S+", segment)
+    kept: list[str] = []
+    saw_number = False
+    for token in tokens:
+        words = re.findall(r"[A-Za-zА-Яа-яЁёÀ-ÿ]+", token)
+        if words:
+            if any(word.lower() not in _ENTRY_ALLOWED_WORDS for word in words):
+                break
+        kept.append(token)
+        if any(ch.isdigit() for ch in token):
+            saw_number = True
+        if saw_number and token.endswith((".", "!", "?")):
+            break
+    return " ".join(kept), saw_number
+
+
+def _extract_symbol(text: str) -> str | None:
+    explicit = _EXPLICIT_SYMBOL_RE.search(text)
+    if explicit:
+        sym = explicit.group(1).upper()
+        if sym not in _SYMBOL_BLACKLIST:
+            return sym[:-4] if sym.endswith("USDT") and len(sym) > 4 else sym
+    for pattern in (_PAIR_RE, _TAG_RE):
+        for match in pattern.finditer(text):
+            sym = match.group(1).upper()
+            if sym in _SYMBOL_BLACKLIST or sym.isdigit():
+                continue
+            if sym.endswith("USDT") and len(sym) > 4:
+                sym = sym[:-4]
+            if sym and sym not in _SYMBOL_BLACKLIST:
+                return sym
+    for match in _BEFORE_SIDE_RE.finditer(text):
+        sym = match.group(1).upper()
+        if sym in _SYMBOL_BLACKLIST or sym.isdigit():
+            continue
+        return sym
+    return None
+
+
+def _direction_word(value: str) -> str | None:
+    low = value.lower()
+    if low in {"long", "buy", "لانگ", "خرید", "лонг", "покупка"}:
+        return "LONG"
+    if low in {"short", "sell", "شورت", "فروش", "шорт", "продажа"}:
+        return "SHORT"
+    return None
+
+
+def _extract_side(text: str) -> str | None:
+    cleaned = re.sub(r"(?i)\b(?:short|long)[\s\-]?term\b", " ", text)
+    priority = _SIDE_PRIORITY_RE.search(cleaned)
+    if priority:
+        side = _direction_word(priority.group(1).strip().split()[0]) if priority.group(1).strip() else None
+        if side:
+            return side
+        token = _SIDE_TOKEN_RE.search(priority.group(1))
+        if token:
+            side = _direction_word(token.group(0))
+            if side:
+                return side
+    pair = _SIDE_PAIR_RE.search(cleaned)
+    if pair:
+        word = next(g for g in pair.groups() if g)
+        side = _direction_word(word)
+        if side:
+            return side
+    counts = Counter()
+    first_side: str | None = None
+    for match in _SIDE_TOKEN_RE.finditer(cleaned):
+        side = _direction_word(match.group(0))
+        if side:
+            counts[side] += 1
+            if first_side is None:
+                first_side = side
+    if len(counts) == 1:
+        return first_side
+    return first_side
+
+
+_NUMBERED_ENTRY_RE = re.compile(
+    r"(?i)(?:entry\s*#?\d+|(?:نقاط\s*ورود|نقطه\s*ورود|محدوده\s*ورود|ورود)\s*#?\d+"
+    r"|(?:точка\s*входа|вход)\s*#?\d+)\s*[:：=\-]?[ \t]*"
+)
+
+
+def _numbered_entries(text: str) -> list[float]:
+    """Collect prices from labelled staged entries such as Entry 1 / Entry 2."""
+    values: list[float] = []
+    for m in _NUMBERED_ENTRY_RE.finditer(text):
+        line_end = text.find("\n", m.end())
+        seg = text[m.end():line_end if line_end != -1 else m.end() + 80]
+        trimmed, _ = _trim_entry_segment(seg)
+        values.extend(_numbers_from(trimmed))
+    return _unique(values)
+
+
+def _extract_entry(text: str) -> tuple[str, list[float], str | None] | None:
+    match = _ENTRY_LABEL_RE.search(text)
+    direct = False
+    if not match:
+        match = _DIRECT_ENTRY_RE.search(text)
+        direct = True
+    if not match:
+        return None
+    raw_seg = _segment(text, match.end(), _ENTRY_END_RE, 240)
+    trimmed, _ = _trim_entry_segment(raw_seg)
+    condition = _CONDITION_RE.search(raw_seg)
+    note_parts: list[str] = []
+    if condition:
+        note_parts.append(_collapse(condition.group(1)) or "")
+    numbered = _numbered_entries(text)
+    if len(numbered) >= 2:
+        return "STAGED", numbered, _collapse("; ".join(p for p in note_parts if p))
+    has_market = bool(re.search(r"(?i)по\s*рынку|\bmarket\b|market\s*price|قیمت\s*بازار|بازار", raw_seg))
+    entries = _unique(_numbers_from(trimmed))
+    if has_market:
+        if re.search(r"(?i)\bmarket\b", raw_seg):
+            note_parts.append("market")
+        elif re.search(r"(?i)по\s*рынку", raw_seg):
+            note_parts.append("по рынку")
+        else:
+            note_parts.append("market")
+        entry_type = "MARKET"
+    elif not entries:
+        if has_market:
+            entry_type = "MARKET"
+        else:
+            return None
+    elif len(entries) == 1:
+        entry_type = "LIMIT"
+    elif re.search(r"(?i)2nd\s+entry|entry\s*(?:#?\d+)|(?:^|\s)\d+\s*\)", raw_seg):
+        entry_type = "STAGED"
+    elif re.search(r"(?i)\d\s*(?:-|to|تا)\s*\d", raw_seg):
+        entry_type = "ZONE"
+    else:
+        entry_type = "STAGED"
+    note = _collapse("; ".join(p for p in note_parts if p))
+    return entry_type, entries, note
+
+
+def _extract_stop(text: str) -> tuple[float, str | None] | None:
+    match = _STOP_LABEL_RE.search(text)
+    if not match:
+        return None
+    raw_seg = _segment(text, match.end(), _STOP_END_RE, 140)
+    for m in _NUMBER_RE.finditer(raw_seg):
+        raw = m.group(1)
+        tail = raw_seg[m.end():m.end() + 4].lstrip()
+        if tail.startswith("%") or tail[:1] in {"x", "X", "×", "Х", "х"}:
+            continue
+        value = float(raw)
+        if value <= 0:
+            continue
+        note_text = raw_seg[:m.start()] + " " + raw_seg[m.end():]
+        return value, _collapse(note_text)
+    return None
+
+
+def _extract_targets(text: str) -> tuple[list[Target], str | None]:
+    match = _TARGET_LABEL_RE.search(text)
+    if not match:
+        return [], None
+    raw_seg = _segment(text, match.end(), _TARGET_END_RE, 700)
+    cleaned = _TARGET_MARKERS_RE.sub(" ", raw_seg)
+    prices = _unique(_numbers_from(cleaned, allow_percent=False))
+    percents = _unique([float(v) for v in _PERCENT_RE.findall(cleaned)])
+    if prices:
+        return [Target(value=v, unit="price") for v in prices], None
+    if percents:
+        return [Target(value=v, unit="percent") for v in percents], None
+    note = _collapse(cleaned, limit=140)
+    return [], note
+
+
+def _extract_leverage(text: str) -> str | None:
+    match = _LEVERAGE_RE.search(text) or _LEVERAGE_FALLBACK_RE.search(text)
+    if not match:
+        return None
+    return re.sub(r"\s+", "", match.group(1)).replace("Х", "x").replace("х", "x").lower()
+
+
+def _classify_body(text: str) -> str:
+    upper = text.upper()
+    if re.search(r"(?i)(target\s*hit|tp\d*\s*hit|hit\s+tp|closed\s+(?:in\s+)?profit|"
+                 r"stopped\s*out|result|results|profit\s*update|update\s*:)", upper):
+        return "UPDATE_OR_RESULT"
+    if re.search(r"(?i)(join\s+(?:vip|premium)|premium\s+channel|vip\s+signal|"
+                 r"برای\s*ورود\s*به\s*vip|لینک\s*ثبت\s*نام|register|registration)", upper):
+        return "PROMO"
+    return "SIGNAL"
+
+
+def _validate(signal: ExtractedSignal) -> tuple[list[str], float]:
+    warnings: list[str] = []
+    confidence = 1.0
+    price_targets = [t.value for t in signal.targets if t.unit == "price"]
+    if signal.entry_type == "MARKET" and not signal.entries:
+        confidence -= 0.1
+        warnings.append("market_entry_without_reference_price")
+    if not signal.targets:
+        confidence -= 0.2
+        warnings.append("missing_numeric_targets")
+    if signal.targets and all(t.unit == "percent" for t in signal.targets):
+        confidence -= 0.1
+        warnings.append("percentage_targets_only")
+    if signal.entries:
+        entry_low, entry_high = min(signal.entries), max(signal.entries)
+        if signal.side == "LONG":
+            if signal.stop_loss >= entry_low:
+                confidence -= 0.3
+                warnings.append("stop_not_below_long_entry")
+            if any(t <= entry_high for t in price_targets):
+                confidence -= 0.25
+                warnings.append("target_not_above_long_entry")
+        else:
+            if signal.stop_loss <= entry_high:
+                confidence -= 0.3
+                warnings.append("stop_not_above_short_entry")
+            if any(t >= entry_low for t in price_targets):
+                confidence -= 0.25
+                warnings.append("target_not_below_short_entry")
+    return warnings, max(0.0, round(confidence, 2))
+
+
+def parse_signal(text: str) -> ParseResult:
+    """Parse one message and return a structured signal or a clear non-signal result.
+
+    A signal requires a symbol, a direction, an entry (price or explicit market
+    entry) and a numeric stop loss. Targets are kept when present, including
+    percentage targets and chart-only notes.
+    """
+    normalized = normalize_text(text)
+    if not normalized:
+        return ParseResult("NON_SIGNAL", None, ("empty_message",))
+
+    symbol = _extract_symbol(normalized)
+    side = _extract_side(normalized)
+    entry = _extract_entry(normalized)
+    stop = _extract_stop(normalized)
+    targets, target_note = _extract_targets(normalized)
+    leverage = _extract_leverage(normalized)
+
+    inferred_side = False
+    if not side and entry and stop and entry[1]:
+        entries = entry[1]
+        stop_value = stop[0]
+        price_targets = [t.value for t in targets if t.unit == "price"]
+        low, high = min(entries), max(entries)
+        if stop_value < low and all(t > high for t in price_targets):
+            side = "LONG"
+            inferred_side = True
+        elif stop_value > high and all(t < low for t in price_targets):
+            side = "SHORT"
+            inferred_side = True
+
+    missing: list[str] = []
+    if not symbol:
+        missing.append("symbol")
+    if not side:
+        missing.append("side")
+    if not entry:
+        missing.append("entry")
+    if not stop:
+        missing.append("stop_loss")
+
+    if len(missing) == 4:
+        return ParseResult("NON_SIGNAL", None, tuple(missing + ["no_signal_fields"]))
+
+    if missing:
+        # Keep the reason visible so evaluation can distinguish updates/ads from
+        # malformed or unsupported signals.
+        body_type = _classify_body(normalized)
+        message_type = "INCOMPLETE" if body_type == "SIGNAL" else "NON_SIGNAL"
+        return ParseResult(message_type, None, tuple(missing))
+
+    assert symbol is not None and side is not None and entry is not None and stop is not None
+    entry_type, entries, entry_note = entry
+    stop_loss, stop_note = stop
+    signal = ExtractedSignal(
+        symbol=symbol,
+        side=side,
+        entry_type=entry_type,
+        entries=tuple(entries),
+        entry_note=entry_note,
+        stop_loss=stop_loss,
+        stop_note=stop_note,
+        targets=tuple(targets),
+        target_note=target_note,
+        leverage=leverage,
+        confidence=1.0,
+        warnings=(),
+    )
+    warnings, confidence = _validate(signal)
+    if inferred_side:
+        warnings = ["side_inferred_from_levels", *warnings]
+        confidence = round(max(0.0, confidence - 0.05), 2)
+    if warnings or confidence != 1.0:
+        signal = ExtractedSignal(
+            symbol=signal.symbol,
+            side=signal.side,
+            entry_type=signal.entry_type,
+            entries=signal.entries,
+            entry_note=signal.entry_note,
+            stop_loss=signal.stop_loss,
+            stop_note=signal.stop_note,
+            targets=signal.targets,
+            target_note=signal.target_note,
+            leverage=signal.leverage,
+            confidence=confidence,
+            warnings=tuple(warnings),
+        )
+    return ParseResult("SIGNAL", signal, ())

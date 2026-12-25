@@ -73,8 +73,10 @@ def format_collect_result(result: CollectResult) -> str:
 
 def format_db_totals(totals: dict[str, Any]) -> str:
     lines = [
-        f"Database: {totals['sources']} sources | {totals['messages']} messages | "
-        f"{totals['sync_states']} sync_state rows | total size: {_fmt_bytes(totals['db_size_bytes'])}",
+        f"Separated data: live={totals.get('live_messages', 0)} | history={totals.get('history_messages', 0)}"
+        f" | live events={totals.get('live_events', 0)} | differences={totals.get('history_differences', 0)}",
+        f"Database: {totals['sources']} sources | {totals['messages']} legacy messages (origin unknown) | "
+        f"{totals['sync_states']} legacy sync_state rows | total size: {_fmt_bytes(totals['db_size_bytes'])}",
         f"  message_versions: {totals.get('message_versions', 0)} | deleted messages: "
         f"{totals.get('deleted_messages', 0)} | live_state rows: {totals.get('live_states', 0)}",
     ]
@@ -258,7 +260,7 @@ def _run_db_init(args: argparse.Namespace) -> int:
     print(f"  Role '{result.role_name}': {'created' if result.role_created else 'existed already; password rotated'}")
     print(f"  Database '{result.database_name}' on {result.host}:{result.port}: "
           f"{'created' if result.database_created else 'existed already'}")
-    print("  Tables sources / messages / sync_state: ready")
+    print("  Collector tables: ready")
     print("  DATABASE_URL saved to project .env (value not shown)")
     return 0
 
@@ -272,12 +274,13 @@ def _run_db_stats(settings: Settings) -> int:
     db = Database(dsn)
     try:
         db.connect()
+        db.ensure_schema()
         totals = db.totals()
         print(format_db_totals(totals))
         for src in db.list_sources():
-            stats = db.message_stats(src["channel_id"])
+            stats = db.history_stats(src["channel_id"])
             name = f"@{src['username']}" if src["username"] else str(src["channel_id"])
-            print(f"  {name} (id {src['channel_id']}): {stats['count']} messages"
+            print(f"  {name} (id {src['channel_id']}): {stats['count']} history messages"
                   f" | ids: {stats['min_message_id']}..{stats['max_message_id']}"
                   f" | range: {_fmt_dt(stats['min_published_at'])} -> {_fmt_dt(stats['max_published_at'])}")
     except Exception as exc:  # noqa: BLE001

@@ -35,7 +35,11 @@ def marked(cid: int) -> int:
 
 class FakeLiveDB:
     def __init__(self):
-        self.messages = {}   # (cid, mid) -> dict
+        self.messages = {}   # live messages
+        self.history = {}
+        self.events = []
+        self.differences = []
+        self.sources = {}
         self.versions = {}   # (cid, mid) -> list[dict]
         self.live_state = {}  # cid -> dict
         self.commits = 0
@@ -47,7 +51,7 @@ class FakeLiveDB:
     def rollback(self):
         self.rollbacks += 1
 
-    def insert_message(self, row):
+    def insert_live_message(self, row):
         key = (row.channel_id, row.message_id)
         if key in self.messages:
             return False
@@ -56,8 +60,28 @@ class FakeLiveDB:
                                   deleted_at=None)
         return True
 
-    def get_message(self, channel_id, message_id):
+    def get_live_message(self, channel_id, message_id):
         return self.messages.get((channel_id, message_id))
+
+    def get_history_message(self, channel_id, message_id):
+        row = self.history.get((channel_id, message_id))
+        return ({"text": row.text, "published_at": row.published_at, "edited_at": row.edited_at}
+                if row else None)
+
+    def insert_history_messages(self, rows, *, origin="backfill"):
+        inserted = 0
+        for row in rows:
+            key = (row.channel_id, row.message_id)
+            if key not in self.history:
+                self.history[key] = row
+                inserted += 1
+        return inserted
+
+    def add_live_event(self, channel_id, message_id, **kwargs):
+        self.events.append(dict(channel_id=channel_id, message_id=message_id, **kwargs))
+
+    def record_history_difference(self, channel_id, message_id, **kwargs):
+        self.differences.append(dict(channel_id=channel_id, message_id=message_id, **kwargs))
 
     def update_message_content(self, channel_id, message_id, *, text, edited_at):
         row = self.messages.get((channel_id, message_id))
@@ -114,6 +138,9 @@ class FakeLiveDB:
     def ensure_schema(self):
         pass
 
+    def upsert_source(self, channel_id, username=None, title=None):
+        self.sources[channel_id] = (username, title)
+
 
 def test_process_new_message_stores_unicode_and_detects_duplicates():
     db = FakeLiveDB()
@@ -122,8 +149,6 @@ def test_process_new_message_stores_unicode_and_detects_duplicates():
     assert process_new_message(db, 111, msg, settings=make_settings(), stats=stats, now=NOW) is True
     row = db.messages[(111, 100)]
     assert row["text"] == UNICODE_TEXT  # original Unicode kept
-    assert db.versions[(111, 100)][0]["version"] == 1
-    assert db.versions[(111, 100)][0]["reason"] == "new"
     assert db.live_state[111]["events_total"] == 1
     # live events must NOT advance the recovery checkpoint
     assert db.live_state[111]["last_message_id"] is None
@@ -132,7 +157,7 @@ def test_process_new_message_stores_unicode_and_detects_duplicates():
 
     assert process_new_message(db, 111, msg, settings=make_settings(), stats=stats, now=NOW) is False
     assert stats.duplicates_skipped == 1 and stats.new_messages == 1
-    assert len(db.versions[(111, 100)]) == 1
+    assert len(db.messages) == 1
     assert db.live_state[111]["events_total"] == 1
 
     # reconciliation path (advance_checkpoint=True) moves the checkpoint
@@ -141,54 +166,28 @@ def test_process_new_message_stores_unicode_and_detects_duplicates():
     assert db.live_state[111]["last_message_id"] == 101
 
 
-def test_edit_updates_row_and_prunes_previous_version_by_default():
+def test_edit_and_delete_preserve_first_live_observation():
     db = FakeLiveDB()
     settings = make_settings()
-    process_new_message(db, 111, make_msg(5, "old text"), settings=settings, now=NOW)
-    edited = make_msg(5, "new text", edit_date=NOW)
-    version = process_edited_message(db, 111, edited, settings=settings, stats=None, now=NOW)
-    assert version == 2
-    row = db.messages[(111, 5)]
-    assert row["text"] == "new text" and row["edited_at"] == NOW and row["received_at"] is not None
-    hist = db.versions[(111, 5)]
-    assert [v["version"] for v in hist] == [2]  # previous version not retained without authorization
-    assert hist[0]["reason"] == "edit"
-    assert db.live_state[111]["events_total"] == 2
-    assert db.live_state[111]["last_message_id"] is None
-
-
-def test_edit_keeps_previous_versions_when_authorized():
-    db = FakeLiveDB()
-    settings = make_settings(live_keep_previous_versions=True)
     process_new_message(db, 111, make_msg(5, "old"), settings=settings, now=NOW)
     process_edited_message(db, 111, make_msg(5, "new", edit_date=NOW), settings=settings, now=NOW)
-    hist = db.versions[(111, 5)]
-    assert [v["version"] for v in hist] == [1, 2]
-    assert [v["text"] for v in hist] == ["old", "new"]
+    process_edited_message(db, 111, make_msg(9, "unseen", edit_date=NOW), settings=settings, now=NOW)
+    process_deleted_messages(db, 111, [5, 9], now=NOW)
+    assert db.messages[(111, 5)]["text"] == "old"
+    assert (111, 9) not in db.messages
+    assert [(event["message_id"], event["kind"]) for event in db.events] == [(5, "edit"), (9, "edit"), (5, "delete"), (9, "delete")]
+    assert db.events[0]["text"] == "new"
 
 
-def test_edit_of_unknown_message_creates_row_and_version():
+def test_history_first_does_not_prevent_live_observation_or_hide_difference():
     db = FakeLiveDB()
-    settings = make_settings()
-    version = process_edited_message(db, 111, make_msg(9, "edited unseen", edit_date=NOW),
-                                     settings=settings, now=NOW)
-    assert version == 1
-    assert db.messages[(111, 9)]["text"] == "edited unseen"
-    assert db.versions[(111, 9)][0]["reason"] == "edit"
-
-
-def test_deleted_messages_are_marked_and_scoped_to_channel():
-    db = FakeLiveDB()
-    for cid, mid in ((111, 1), (111, 2), (222, 1)):
-        process_new_message(db, cid, make_msg(mid, "x"), settings=make_settings(), now=NOW)
-    stats = LiveStats(started_at=NOW)
-    marked = process_deleted_messages(db, 111, [1, 2, 999], stats=stats, now=NOW)
-    assert marked == 2
-    assert db.messages[(111, 1)]["deleted_at"] == NOW
-    assert db.messages[(111, 2)]["deleted_at"] == NOW
-    assert db.messages[(222, 1)]["deleted_at"] is None  # other channel untouched
-    assert stats.deleted_events == 1 and stats.deleted_messages_marked == 2
-    assert db.live_state[222]["events_total"] == 1  # unchanged for other channel
+    entity = SimpleNamespace(id=111)
+    asyncio.run(reconcile_source(FakeReconcileClient([[make_msg(5, "history")]]), db, entity,
+                                 settings=make_settings()))
+    process_new_message(db, 111, make_msg(5, "live"), settings=make_settings(), now=NOW)
+    assert db.messages[(111, 5)]["text"] == "live"
+    assert db.history[(111, 5)].text == "history"
+    assert db.differences[0]["live_text"] == "live"
 
 
 class FakeReconcileClient:
@@ -226,8 +225,8 @@ def test_reconcile_resumes_from_checkpoint_and_dedupes():
                                           session_window=(NOW - timedelta(seconds=5), NOW)))
     assert counts["new"] == 2 and counts["skipped"] == 2 and counts["last_id"] == 12
     assert client.calls[0] == {"entity_id": 111, "min_id": 10, "reverse": True, "limit": 50}
-    assert db.messages[(111, 12)]["text"] == "b"
-    assert db.versions[(111, 12)][0]["reason"] == "catch_up"
+    assert db.history[(111, 12)].text == "b"
+    assert (111, 12) not in db.messages
     assert db.live_state[111]["last_message_id"] == 12
     assert db.live_state[111]["caught_up_at"] is not None
     assert stats.missed_recovered == 2  # both dated NOW-1s, inside the session window
@@ -272,8 +271,9 @@ def test_reconcile_recovers_edits_but_not_deletions():
     client = FakeReconcileClient([[make_msg(7, "new text", edit_date=NOW), make_msg(8, "same"), make_msg(10, "fresh")]])
     counts = asyncio.run(reconcile_source(client, db, entity, settings=settings))
     assert counts["edits"] == 1 and counts["new"] == 1 and counts["skipped"] == 1
-    assert db.messages[(111, 7)]["text"] == "new text"
-    assert [v["version"] for v in db.versions[(111, 7)]] == [2]  # pruned v1
+    assert db.messages[(111, 7)]["text"] == "old text"
+    assert db.history[(111, 7)].text == "new text"
+    assert db.differences[0]["history_text"] == "new text"
     assert db.messages[(111, 9)]["deleted_at"] is None  # deletions are not recoverable from history
     assert db.live_state[111]["last_message_id"] == 10
 
@@ -291,7 +291,7 @@ def test_reconcile_interrupted_keeps_last_committed_checkpoint():
     except ConnectionError:
         raised = True
     assert raised
-    assert (111, 21) in db.messages and (111, 22) in db.messages and (111, 23) not in db.messages
+    assert (111, 21) in db.history and (111, 22) in db.history and (111, 23) not in db.history
     assert db.live_state[111]["last_message_id"] == 22  # only processed ids advance the checkpoint
     assert db.rollbacks >= 1
     # next pass resumes exactly from 22
@@ -327,10 +327,11 @@ def test_event_handlers_only_process_allowed_channels():
 
     # allowed edit + delete
     asyncio.run(collector.on_message_edited(_event(marked(111), message=make_msg(7, "edited text", edit_date=NOW))))
-    assert db.messages[(111, 7)]["text"] == "edited text"
+    assert db.messages[(111, 7)]["text"] == UNICODE_TEXT
+    assert db.events[-1]["text"] == "edited text"
     assert collector.stats.edited_messages == 1
     asyncio.run(collector.on_message_deleted(_event(marked(111), deleted_ids=[7])))
-    assert db.messages[(111, 7)]["deleted_at"] is not None
+    assert db.events[-1]["kind"] == "delete"
     assert collector.stats.deleted_events == 1
 
     # delete event for other channel ignored
@@ -443,7 +444,7 @@ def test_run_loop_native_reconnect_ordering_and_final_reconcile():
     assert any("[reconcile:final]" in p for p in printed)
     # after reconnect reconcile the checkpoint is 50; after final it is 60
     assert db.live_state[111]["last_message_id"] == 60
-    assert (111, 50) in db.messages and (111, 60) in db.messages
+    assert (111, 50) in db.history and (111, 60) in db.history
     assert any("[live] native reconnect finished" in p for p in printed)
 
 
@@ -503,6 +504,7 @@ def test_run_live_listen_resolves_sources_and_reports_resolution_errors():
     assert any("resolve @bad" in e for e in stats.errors)
     assert stats.membership == {"@ok": "not-member"}
     assert stats.native_catch_up_calls >= 1
+    assert db.sources[777] == ("ok", "Ok")
 
 
 def test_live_settings_parsing_and_bool_validation():

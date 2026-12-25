@@ -1,22 +1,8 @@
-"""Live collector: NewMessage / MessageEdited / MessageDeleted for allowed sources only.
+"""Collect live Telegram updates and store history recovery separately.
 
-Library-first design (Telethon 1.46):
-- Native update synchronization stays enabled: ``client.catch_up()`` (UpdatesTooLong ->
-  ``updates.getDifference`` via the Telethon message box) is the native update-recovery
-  mechanism. ``build_client(..., catch_up=True)`` lets Telethon persist/load update state.
-- Native automatic reconnection is handled by Telethon's sender. We only observe the
-  ``auto_reconnect_callback`` hook to know when a reconnect finished, then trigger
-  native ``client.catch_up()`` and a history reconciliation pass.
-- History reconciliation (``reconcile_source``) is our own safety net layered on the
-  existing database layer: it scans existing messages with id > checkpoint in ascending
-  order, deduplicates through the UNIQUE (channel_id, message_id) constraint, recovers
-  missed new messages and best-effort edits. It cannot recover deletions (noted).
-- Handlers are registered BEFORE ``client.catch_up()`` is called.
-- Recovery checkpoint (``live_state.last_message_id``) is advanced ONLY by history
-  reconciliation (per processed message in ascending order, committed immediately), never
-  by individual live events; concurrent live events therefore cannot skip a gap.
-- Periodic reconciliation is configurable (``LIVE_CATCH_UP_INTERVAL``) and disabled by
-  default (0); reconciliation still runs at startup, after reconnect and at the end.
+The first received new-message event is preserved as an observation. Edits and
+ deletions are recorded separately. History reconciliation never writes live data.
+Telethon catch-up can deliver delayed updates; receipt does not prove originality.
 """
 from __future__ import annotations
 
@@ -208,12 +194,7 @@ def process_new_message(
     reason: str = "new",
     advance_checkpoint: bool = False,
 ) -> bool:
-    """Store a new message (deduplicated) + version row. Returns True if inserted.
-
-    Live events call this with ``advance_checkpoint=False`` so they never move the
-    recovery checkpoint; reconciliation passes ``advance_checkpoint=True`` because it
-    scans message ids strictly in ascending order.
-    """
+    """Preserve the first observed new-message event; return whether inserted."""
     now = now or _utcnow()
     mid = int(msg.id)
     row = MessageRow(
@@ -225,17 +206,23 @@ def process_new_message(
         edited_at=getattr(msg, "edit_date", None),
     )
     checkpoint = mid if advance_checkpoint else None
-    inserted = db.insert_message(row)
+    inserted = db.insert_live_message(row)
     if not inserted:
         if stats is not None:
             stats.duplicates_skipped += 1
         _touch_live_state(db, channel_id, checkpoint_id=checkpoint, event_at=None, now=now, add_events=0)
         db.commit()
         return False
-    db.add_message_version(
-        channel_id, mid, text=row.text, published_at=row.published_at,
-        edited_at=row.edited_at, reason=reason, recorded_at=now,
-    )
+    historical = db.get_history_message(channel_id, mid)
+    if historical is not None and (historical.get("text") != row.text
+            or historical.get("edited_at") != row.edited_at
+            or historical.get("published_at") != row.published_at):
+        db.record_history_difference(channel_id, mid, live_text=row.text,
+                                     history_text=historical.get("text"), observed_at=now,
+                                     live_published_at=row.published_at,
+                                     history_published_at=historical.get("published_at"),
+                                     live_edited_at=row.edited_at,
+                                     history_edited_at=historical.get("edited_at"))
     _touch_live_state(db, channel_id, checkpoint_id=checkpoint, event_at=now, now=now, add_events=1)
     db.commit()
     if stats is not None and reason == "new":
@@ -259,34 +246,21 @@ def process_edited_message(
     now: datetime | None = None,
     reason: str = "edit",
     advance_checkpoint: bool = False,
-) -> int:
-    """Update message content, record the new authorized version and prune old ones if not allowed."""
+) -> None:
+    """Record an edit without changing the first live observation."""
     now = now or _utcnow()
     mid = int(msg.id)
     text = _message_text(msg)
     edited_at = getattr(msg, "edit_date", None) or now
     checkpoint = mid if advance_checkpoint else None
-    existing = db.get_message(channel_id, mid)
-    if existing is None:
-        db.insert_message(
-            MessageRow(
-                channel_id=channel_id, message_id=mid, text=text,
-                published_at=getattr(msg, "date", None), received_at=now, edited_at=edited_at,
-            )
-        )
-    else:
-        db.update_message_content(channel_id, mid, text=text, edited_at=edited_at)
-    version = db.add_message_version(
-        channel_id, mid, text=text, published_at=getattr(msg, "date", None),
-        edited_at=edited_at, reason=reason, recorded_at=now,
-    )
-    if not settings.live_keep_previous_versions:
-        db.prune_message_versions(channel_id, mid, keep_from_version=version)
+    db.add_live_event(channel_id, mid, kind="edit", text=text,
+                      published_at=getattr(msg, "date", None), edited_at=edited_at,
+                      recorded_at=now)
+
     _touch_live_state(db, channel_id, checkpoint_id=checkpoint, event_at=now, now=now, add_events=1)
     db.commit()
     if stats is not None:
         stats.edited_messages += 1
-    return version
 
 
 def process_deleted_messages(
@@ -302,7 +276,12 @@ def process_deleted_messages(
     ids = [int(i) for i in deleted_ids]
     if not ids:
         return 0
-    marked = db.mark_messages_deleted(channel_id, ids, deleted_at=now)
+    marked = 0
+    for mid in ids:
+        if db.get_live_message(channel_id, mid) is not None:
+            marked += 1
+        db.add_live_event(channel_id, mid, kind="delete", text=None,
+                          published_at=None, edited_at=None, recorded_at=now)
     _touch_live_state(db, channel_id, checkpoint_id=None, event_at=now, now=now, add_events=len(ids))
     db.commit()
     if stats is not None:
@@ -321,21 +300,17 @@ async def reconcile_source(
     limit: int | None = None,
     session_window: tuple[datetime, datetime] | None = None,
 ) -> dict[str, Any]:
-    """Reconcile stored history with the server for one source (ascending pages).
+    """Store history observations separately and record text differences.
 
-    Starts from the recovery checkpoint (``live_state.last_message_id``) or, if absent,
-    from the newest stored message id (falling back to the newest ``limit`` messages when
-    the channel has nothing stored). New messages are inserted, edits on already stored
-    messages are applied best-effort, duplicates are skipped. The checkpoint is advanced
-    per processed message and committed immediately, so an interrupted pass resumes
-    exactly where it stopped. Deletions cannot be recovered from history.
+    Checkpoints move only after each stored observation commits. History cannot
+    recover deletions or guarantee the original version of a message.
     """
     channel_id = int(entity.id)
     state = db.get_live_state(channel_id)
     if state is not None and state.last_message_id is not None:
         baseline: int | None = state.last_message_id
     else:
-        baseline = db.message_stats(channel_id)["max_message_id"]
+        baseline = None
     cap = int(limit or settings.live_catch_up_limit)
     counts: dict[str, Any] = {
         "new": 0, "edits": 0, "skipped": 0, "processed": 0,
@@ -354,39 +329,32 @@ async def reconcile_source(
         async def handle_message(msg: Any, now: datetime) -> None:
             nonlocal current
             mid = int(msg.id)
-            existing = db.get_message(channel_id, mid)
-            if existing is None:
-                inserted = process_new_message(
-                    db, channel_id, msg, settings=settings, stats=None, now=now,
-                    reason="catch_up", advance_checkpoint=True,
-                )
-                if inserted:
-                    counts["new"] += 1
-                    if session_window is not None and stats is not None:
-                        pub = getattr(msg, "date", None)
-                        if pub is not None and session_window[0] <= pub <= session_window[1]:
-                            stats.missed_recovered += 1
-                    counts["last_id"] = mid if counts["last_id"] is None else max(int(counts["last_id"]), mid)
-                else:
-                    counts["skipped"] += 1
+            existing = db.get_live_message(channel_id, mid)
+            row = MessageRow(channel_id=channel_id, message_id=mid, text=_message_text(msg),
+                             published_at=getattr(msg, "date", None), received_at=now,
+                             edited_at=getattr(msg, "edit_date", None))
+            inserted = db.insert_history_messages([row], origin="reconciliation")
+            if existing is not None and (existing.get("text") != row.text
+                    or existing.get("edited_at") != row.edited_at
+                    or existing.get("published_at") != row.published_at):
+                db.record_history_difference(channel_id, mid, live_text=existing.get("text"),
+                                             history_text=row.text, observed_at=now,
+                                             live_published_at=existing.get("published_at"),
+                                             history_published_at=row.published_at,
+                                             live_edited_at=existing.get("edited_at"),
+                                             history_edited_at=row.edited_at)
+                counts["edits"] += 1
+            elif inserted and existing is None:
+                counts["new"] += 1
+                if session_window is not None and stats is not None:
+                    pub = getattr(msg, "date", None)
+                    if pub is not None and session_window[0] <= pub <= session_window[1]:
+                        stats.missed_recovered += 1
             else:
-                new_text = _message_text(msg)
-                new_edit = getattr(msg, "edit_date", None)
-                old_edit = existing.get("edited_at")
-                changed = (new_text != existing.get("text")) or (
-                    new_edit is not None and (old_edit is None or new_edit > old_edit)
-                )
-                if changed:
-                    process_edited_message(
-                        db, channel_id, msg, settings=settings, stats=None, now=now,
-                        reason="reconcile_edit", advance_checkpoint=True,
-                    )
-                    counts["edits"] += 1
-                else:
-                    _touch_live_state(db, channel_id, checkpoint_id=mid, event_at=None, now=now, add_events=0)
-                    db.commit()
-                    counts["skipped"] += 1
-                counts["last_id"] = mid if counts["last_id"] is None else max(int(counts["last_id"]), mid)
+                counts["skipped"] += 1
+            _touch_live_state(db, channel_id, checkpoint_id=mid, event_at=None, now=now)
+            db.commit()
+            counts["last_id"] = mid if counts["last_id"] is None else max(int(counts["last_id"]), mid)
             counts["processed"] += 1
             if current is None or mid > current:
                 current = mid
@@ -523,11 +491,11 @@ class LiveCollector:
         now = _utcnow()
         msg = event.message
         try:
-            version = process_edited_message(
+            process_edited_message(
                 self.db, channel_id, msg, settings=self.settings, stats=self.stats, now=now,
                 reason="edit", advance_checkpoint=False,
             )
-            self.print_fn(f"[event] EDIT {self._label(channel_id)} msg={msg.id} version={version}")
+            self.print_fn(f"[event] EDIT {self._label(channel_id)} msg={msg.id} recorded")
         except Exception as exc:  # noqa: BLE001
             self._record_error(channel_id, "edit", exc)
 
@@ -684,6 +652,7 @@ async def run_live_listen(
     entities: dict[int, Any] = {}
     labels: dict[int, str] = {}
     resolve_errors: list[str] = []
+    db.ensure_schema()
     for source in sources:
         try:
             entity = await client.get_entity(source)
@@ -694,11 +663,12 @@ async def run_live_listen(
         entities[channel_id] = entity
         username = getattr(entity, "username", None)
         labels[channel_id] = f"@{username}" if username else str(source)
+        db.upsert_source(channel_id, username=username, title=getattr(entity, "title", None))
+        db.commit()
     collector = LiveCollector(client, db, settings, entities, labels, print_fn=print_fn)
     collector.stats.errors.extend(resolve_errors)
     for err in resolve_errors:
         print_fn(f"[error] {err}")
-    db.ensure_schema()
     stats = await collector.run(duration)
     stats.api_requests_total = collector.api.count
     stats.api_requests_by_type = dict(collector.api.by_type)

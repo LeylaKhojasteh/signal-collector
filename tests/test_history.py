@@ -52,7 +52,7 @@ class FakeDB:
             oldest_collected_id=oldest_collected_id, newest_collected_id=newest_collected_id,
             total_collected=total_collected, last_synced_at=synced_at, status=status, last_error=last_error)
 
-    def insert_messages(self, rows):
+    def insert_history_messages(self, rows):
         inserted = 0
         for row in rows:
             key = (row.channel_id, row.message_id)
@@ -61,7 +61,7 @@ class FakeDB:
                 inserted += 1
         return inserted
 
-    def message_stats(self, channel_id):
+    def history_stats(self, channel_id):
         rows = [r for (cid, _mid), r in self.messages.items() if cid == channel_id]
         ids = [r.message_id for r in rows]
         return {"count": len(rows), "min_message_id": min(ids) if ids else None,

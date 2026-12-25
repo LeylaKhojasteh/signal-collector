@@ -82,13 +82,13 @@ async def collect_history(
             nonlocal oldest, newest, total
             if not batch:
                 return total
-            inserted_now = db.insert_messages(batch)
+            inserted_now = db.insert_history_messages(batch)
             result.inserted += inserted_now
             ids = [row.message_id for row in batch]
             batch_min, batch_max = min(ids), max(ids)
             oldest = batch_min if oldest is None else min(oldest, batch_min)
             newest = batch_max if newest is None else max(newest, batch_max)
-            total = int(db.message_stats(channel_id)["count"])
+            total = int(db.history_stats(channel_id)["count"])
             db.update_sync_state(
                 channel_id,
                 oldest_collected_id=oldest,
@@ -118,7 +118,7 @@ async def collect_history(
                 flush_batch()
 
         flush_batch()
-        total = int(db.message_stats(channel_id)["count"])
+        total = int(db.history_stats(channel_id)["count"])
         db.update_sync_state(
             channel_id,
             oldest_collected_id=oldest,

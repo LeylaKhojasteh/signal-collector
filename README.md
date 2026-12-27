@@ -108,7 +108,7 @@ This is still a test snapshot, not a full production archive:
 
 - 20 channels are joined and pinned to live monitoring: 6 from 2026-12-26
   19:00 Tehran and 14 from 20:08. Another 26 of 46 eligible channels have not
-  been joined yet.
+  been joined yet. See [channels.md](channels.md) for the current list.
 - History is not complete. It covers a 14-day evaluation window (11 to 26
   December) plus some older partial rows for a few channels, and it was
   collected while the laptop was running.

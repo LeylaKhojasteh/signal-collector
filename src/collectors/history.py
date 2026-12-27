@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from src.collectors.telegram import describe_error
+from src.collectors.telegram import describe_error, is_forwarded_message
 from src.config import Settings
 from src.database.postgres import MessageRow
 
@@ -26,6 +26,7 @@ class CollectResult:
     fetched: int = 0
     inserted: int = 0
     skipped_existing: int = 0
+    skipped_forwarded: int = 0
     resumed_from_id: int | None = None
     oldest_stored_id: int | None = None
     newest_stored_id: int | None = None
@@ -58,6 +59,8 @@ async def collect_history(
     channel_id: int | None = None
     oldest: int | None = None
     newest: int | None = None
+    stored_oldest: int | None = None
+    stored_newest: int | None = None
     total = 0
     batch: list[MessageRow] = []
     try:
@@ -77,9 +80,11 @@ async def collect_history(
             newest = state.newest_collected_id
             total = state.total_collected
         result.resumed_from_id = oldest
+        stored_oldest = oldest
+        stored_newest = newest
 
         def flush_batch() -> int:
-            nonlocal oldest, newest, total
+            nonlocal oldest, newest, stored_oldest, stored_newest, total
             if not batch:
                 return total
             inserted_now = db.insert_history_messages(batch)
@@ -88,6 +93,8 @@ async def collect_history(
             batch_min, batch_max = min(ids), max(ids)
             oldest = batch_min if oldest is None else min(oldest, batch_min)
             newest = batch_max if newest is None else max(newest, batch_max)
+            stored_oldest = batch_min if stored_oldest is None else min(stored_oldest, batch_min)
+            stored_newest = batch_max if stored_newest is None else max(stored_newest, batch_max)
             total = int(db.history_stats(channel_id)["count"])
             db.update_sync_state(
                 channel_id,
@@ -104,10 +111,16 @@ async def collect_history(
 
         async for msg in client.iter_messages(entity, limit=limit, offset_id=oldest or 0):
             result.fetched += 1
+            mid = int(msg.id)
+            if is_forwarded_message(msg):
+                result.skipped_forwarded += 1
+                oldest = mid if oldest is None else min(oldest, mid)
+                newest = mid if newest is None else max(newest, mid)
+                continue
             batch.append(
                 MessageRow(
                     channel_id=channel_id,
-                    message_id=int(msg.id),
+                    message_id=mid,
                     text=_message_text(msg),
                     published_at=getattr(msg, "date", None),
                     received_at=received,
@@ -158,9 +171,9 @@ async def collect_history(
                     db.rollback()
                 except Exception:  # noqa: BLE001
                     pass
-    result.skipped_existing = max(0, result.fetched - result.inserted)
-    result.oldest_stored_id = oldest
-    result.newest_stored_id = newest
+    result.skipped_existing = max(0, result.fetched - result.inserted - result.skipped_forwarded)
+    result.oldest_stored_id = stored_oldest if stored_oldest is not None else oldest
+    result.newest_stored_id = stored_newest if stored_newest is not None else newest
     result.total_in_db = total
     result.duration_s = round(time.perf_counter() - started, 2)
     return result

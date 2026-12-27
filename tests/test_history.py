@@ -19,8 +19,9 @@ def make_settings(**overrides) -> Settings:
     return replace(settings, **overrides) if overrides else settings
 
 
-def make_msg(mid: int, text: str = "", edit_date=None):
-    return SimpleNamespace(id=mid, text=text, date=T0 - timedelta(hours=mid), edit_date=edit_date)
+def make_msg(mid: int, text: str = "", edit_date=None, fwd_from=None):
+    return SimpleNamespace(id=mid, text=text, date=T0 - timedelta(hours=mid), edit_date=edit_date,
+                           fwd_from=fwd_from)
 
 
 class FakeDB:
@@ -198,3 +199,18 @@ def test_collect_history_respects_limit():
     assert res.fetched == 3 and res.inserted == 3
     assert sorted(mid for (_cid, mid) in db.messages) == [8, 9, 10]
     assert res.oldest_stored_id == 8 and res.newest_stored_id == 10
+
+
+def test_collect_history_skips_forwarded_and_advances_checkpoint():
+    msgs = [make_msg(4, "forwarded signal", fwd_from=object()), make_msg(3, "original"),
+            make_msg(2, "another forwarded", fwd_from=object())]
+    db = FakeDB()
+    res = asyncio.run(collect_history(FakeHistoryClient(msgs), db, "@testchan", limit=10,
+                                      settings=make_settings()))
+    assert res.status == "ok"
+    assert (res.fetched, res.inserted, res.skipped_forwarded, res.skipped_existing) == (3, 1, 2, 0)
+    assert sorted(mid for (_cid, mid) in db.messages) == [3]
+    assert res.oldest_stored_id == 3 and res.newest_stored_id == 3
+    assert db.states[111]["oldest_collected_id"] == 2
+    assert db.states[111]["newest_collected_id"] == 4
+    assert db.states[111]["total_collected"] == 1

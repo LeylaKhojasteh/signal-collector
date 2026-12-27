@@ -17,7 +17,7 @@ from telethon import errors, events, utils
 from telethon.tl.functions.channels import GetParticipantRequest
 from telethon.tl.types import InputPeerSelf
 
-from src.collectors.telegram import describe_error
+from src.collectors.telegram import describe_error, is_forwarded_message
 from src.config import Settings
 from src.database.postgres import MessageRow
 from src.extraction.pipeline import store_live_signal
@@ -39,6 +39,7 @@ class LiveStats:
     deleted_messages_marked: int = 0
     duplicates_skipped: int = 0
     ignored_events: int = 0
+    forwarded_skipped: int = 0
     # --- history reconciliation ---
     reconcile_runs: int = 0
     reconcile_new: int = 0
@@ -204,6 +205,13 @@ def process_new_message(
     """Preserve the first observed new-message event; return whether inserted."""
     now = now or _utcnow()
     mid = int(msg.id)
+    if is_forwarded_message(msg):
+        if stats is not None:
+            stats.forwarded_skipped += 1
+        if advance_checkpoint:
+            _touch_live_state(db, channel_id, checkpoint_id=mid, event_at=None, now=now)
+            db.commit()
+        return False
     row = MessageRow(
         channel_id=channel_id,
         message_id=mid,
@@ -258,6 +266,10 @@ def process_edited_message(
     """Record an edit without changing the first live observation."""
     now = now or _utcnow()
     mid = int(msg.id)
+    if is_forwarded_message(msg):
+        if stats is not None:
+            stats.forwarded_skipped += 1
+        return
     text = _message_text(msg)
     edited_at = getattr(msg, "edit_date", None) or now
     checkpoint = mid if advance_checkpoint else None
@@ -321,8 +333,8 @@ async def reconcile_source(
     live_started_at = state.live_started_at if state is not None else None
     cap = int(limit or settings.live_catch_up_limit)
     counts: dict[str, Any] = {
-        "new": 0, "live_new": 0, "edits": 0, "skipped": 0, "deleted": 0, "processed": 0,
-        "pages": 0, "last_id": baseline, "truncated": False,
+        "new": 0, "live_new": 0, "edits": 0, "skipped": 0, "forwarded": 0, "deleted": 0,
+        "processed": 0, "pages": 0, "last_id": baseline, "truncated": False,
     }
     seen_ids: set[int] = set()
     current = baseline
@@ -339,6 +351,18 @@ async def reconcile_source(
             nonlocal current
             mid = int(msg.id)
             seen_ids.add(mid)
+            if is_forwarded_message(msg):
+                counts["skipped"] += 1
+                counts["forwarded"] += 1
+                if stats is not None:
+                    stats.forwarded_skipped += 1
+                _touch_live_state(db, channel_id, checkpoint_id=mid, event_at=None, now=now)
+                db.commit()
+                counts["last_id"] = mid if counts["last_id"] is None else max(int(counts["last_id"]), mid)
+                counts["processed"] += 1
+                if current is None or mid > current:
+                    current = mid
+                return
             published = getattr(msg, "date", None)
             existing = db.get_live_message(channel_id, mid)
             row = MessageRow(channel_id=channel_id, message_id=mid, text=_message_text(msg),
@@ -510,6 +534,10 @@ class LiveCollector:
             return
         now = _utcnow()
         msg = event.message
+        if is_forwarded_message(msg):
+            self.stats.forwarded_skipped += 1
+            self.print_fn(f"[event] FORWARD {self._label(channel_id)} msg={msg.id} skipped")
+            return
         try:
             inserted = process_new_message(
                 self.db, channel_id, msg, settings=self.settings, stats=self.stats, now=now,
@@ -531,6 +559,10 @@ class LiveCollector:
             return
         now = _utcnow()
         msg = event.message
+        if is_forwarded_message(msg):
+            self.stats.forwarded_skipped += 1
+            self.print_fn(f"[event] FORWARD EDIT {self._label(channel_id)} msg={msg.id} skipped")
+            return
         try:
             process_edited_message(
                 self.db, channel_id, msg, settings=self.settings, stats=self.stats, now=now,

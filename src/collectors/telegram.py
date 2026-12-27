@@ -42,6 +42,11 @@ def describe_error(exc: BaseException) -> str:
     return f"{name}: {text}" if text else name
 
 
+def is_forwarded_message(msg: Any) -> bool:
+    """Return True when Telethon marks a message as forwarded from another chat."""
+    return getattr(msg, "fwd_from", None) is not None or getattr(msg, "forward", None) is not None
+
+
 def build_client(settings: Settings, *, catch_up: bool = False) -> TelegramClient:
     """Create the project's own Telethon client (never reuses Hermes sessions).
 

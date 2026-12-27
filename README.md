@@ -18,7 +18,9 @@ recover missed messages.
 The parser recognizes complete signals with symbol, direction, entry, stop loss
 and targets. It supports several channel formats, including numbered targets
 and multiple entries or stops. Result updates, analysis posts, ads, locked
-placeholders and incomplete messages are ignored.
+placeholders and incomplete messages are ignored. Forwarded posts are skipped
+during history and live collection, so forwarded VIP signals are not stored or
+parsed.
 
 There are 69 offline tests using fake Telegram and database objects.
 
@@ -106,8 +108,8 @@ Other common commands:
 
 This is still a test snapshot, not a full production archive:
 
-- 20 channels are joined and pinned to live monitoring: 6 from 2026-12-26
-  19:00 Tehran and 14 from 20:08. Another 26 of 46 eligible channels have not
+- 19 channels are joined and pinned to live monitoring: 6 from 2026-12-26
+  19:00 Tehran and 13 from 20:08. Another 26 of 45 eligible channels have not
   been joined yet. See [channels.md](channels.md) for the current list.
 - History is not complete. It covers a 14-day evaluation window (11 to 26
   December) plus some older partial rows for a few channels, and it was

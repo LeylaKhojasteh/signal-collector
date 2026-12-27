@@ -24,9 +24,9 @@ def make_settings(**overrides) -> Settings:
     return replace(settings, **overrides) if overrides else settings
 
 
-def make_msg(mid: int, text: str = "", date=None, edit_date=None):
+def make_msg(mid: int, text: str = "", date=None, edit_date=None, fwd_from=None):
     return SimpleNamespace(id=mid, text=text, date=date or (NOW - timedelta(seconds=1)),
-                           edit_date=edit_date)
+                           edit_date=edit_date, fwd_from=fwd_from)
 
 
 def marked(cid: int) -> int:
@@ -183,6 +183,42 @@ def test_process_new_message_stores_unicode_and_detects_duplicates():
     assert process_new_message(db, 111, make_msg(101, "reconciled"), settings=make_settings(),
                                stats=None, now=NOW, reason="catch_up", advance_checkpoint=True) is True
     assert db.live_state[111]["last_message_id"] == 101
+
+
+def test_forwarded_messages_are_skipped_in_live_and_reconcile():
+    db = FakeLiveDB()
+    settings = make_settings()
+    stats = LiveStats(started_at=NOW)
+    fwd = make_msg(10, UNICODE_TEXT, date=NOW, fwd_from=object())
+    assert process_new_message(db, 111, fwd, settings=settings, stats=stats, now=NOW) is False
+    assert db.messages == {} and db.signals == {}
+    assert stats.forwarded_skipped == 1
+
+    process_edited_message(db, 111, make_msg(11, UNICODE_TEXT, edit_date=NOW, fwd_from=object()),
+                           settings=settings, stats=stats, now=NOW)
+    assert db.messages == {} and db.events == [] and db.signals == {}
+    assert stats.forwarded_skipped == 2
+
+    entity = SimpleNamespace(id=111, username="chan", title="Chan")
+    collector = LiveCollector(None, db, settings, {111: entity}, print_fn=lambda _line: None)
+    asyncio.run(collector.on_new_message(_event(marked(111), message=make_msg(
+        12, UNICODE_TEXT, date=NOW, fwd_from=object()))))
+    assert db.messages == {} and db.signals == {}
+    assert collector.stats.forwarded_skipped == 1
+
+    db.ensure_live_started(111, NOW - timedelta(hours=1))
+    db.live_state[111]["last_message_id"] = 20
+    client = FakeReconcileClient([[
+        make_msg(21, "original", date=NOW - timedelta(minutes=5)),
+        make_msg(22, UNICODE_TEXT, date=NOW - timedelta(minutes=4), fwd_from=object()),
+        make_msg(23, UNICODE_TEXT, date=NOW - timedelta(minutes=3)),
+    ]])
+    counts = asyncio.run(reconcile_source(client, db, entity, settings=settings, stats=stats))
+    assert counts["live_new"] == 2 and counts["forwarded"] == 1 and counts["skipped"] == 1
+    assert counts["last_id"] == 23 and db.live_state[111]["last_message_id"] == 23
+    assert (111, 21) in db.messages and (111, 22) not in db.messages and (111, 23) in db.messages
+    assert (111, 22) not in db.signals and (111, 23) in db.signals
+    assert stats.forwarded_skipped == 3
 
 
 def test_edit_and_delete_preserve_first_live_observation():

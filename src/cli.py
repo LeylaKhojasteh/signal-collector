@@ -98,7 +98,8 @@ def format_live_summary(stats: tg_live.LiveStats) -> str:
         f"Live listen summary: duration={duration}",
         f"  Live delivery: new={stats.new_messages} | edited={stats.edited_messages}"
         f" | deleted_events={stats.deleted_events} (marked={stats.deleted_messages_marked})"
-        f" | live_duplicates={stats.duplicates_skipped} | ignored_non_allowed={stats.ignored_events}",
+        f" | live_duplicates={stats.duplicates_skipped} | ignored_non_allowed={stats.ignored_events}"
+        f" | forwarded_skipped={stats.forwarded_skipped}",
         ("  Live receive latency: count=0 (no live new events)"
          if lat["count"] == 0 else
          f"  Live receive latency: count={lat['count']} min={lat['min_s']}s"

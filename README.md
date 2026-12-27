@@ -128,9 +128,6 @@ This is still a test snapshot, not a full production archive:
   deleted content.
 - Deletions during a full disconnect are found only inside the reconnection
   scan range. Older history deletions need a full rescan.
-- The listener is meant to run as a single local process. Production hosting,
-  monitoring and backups are planned for later.
-- Keep `.env`, `sessions/` and logs out of Git.
 
 See `docs/decisions/001-telegram-ingestion.md` for the Telegram ingestion
 decision.

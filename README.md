@@ -34,6 +34,8 @@ plus a PostgreSQL dataset.
 - `src/database/postgres.py` - all SQL queries and table definitions.
 - `src/database/bootstrap.py` - one-time local PostgreSQL setup.
 - `src/extraction/parser.py` - rule-based signal parser.
+- `src/extraction/models.py` - signal and parse result data structures.
+- `src/extraction/normalize.py` - number and symbol normalization helpers.
 - `src/extraction/pipeline.py` - stores parsed signals in the signal tables.
 - `tests/` - offline unit tests with fake Telegram/DB objects.
 

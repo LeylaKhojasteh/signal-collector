@@ -67,17 +67,6 @@ def _env_float(environ: Mapping[str, str], name: str, default: float) -> float:
         raise ConfigError(f"{name} must be a number") from exc
 
 
-def _env_bool(environ: Mapping[str, str], name: str, default: bool) -> bool:
-    raw = (environ.get(name) or "").strip().lower()
-    if not raw:
-        return default
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    raise ConfigError(f"{name} must be a boolean (1/0/true/false)")
-
-
 @dataclass(frozen=True)
 class Settings:
     api_id: int = field(repr=False)
@@ -96,7 +85,6 @@ class Settings:
     live_listen_seconds: int = 60
     live_catch_up_limit: int = 200
     live_catch_up_interval: float = 0.0
-    live_keep_previous_versions: bool = False
 
     def require_database_url(self) -> str:
         if not self.database_url:
@@ -149,5 +137,4 @@ class Settings:
             live_listen_seconds=_env_int(environ, "LIVE_LISTEN_SECONDS", 60),
             live_catch_up_limit=_env_int(environ, "LIVE_CATCH_UP_LIMIT", 200),
             live_catch_up_interval=_env_float(environ, "LIVE_CATCH_UP_INTERVAL", 0.0),
-            live_keep_previous_versions=_env_bool(environ, "LIVE_KEEP_PREVIOUS_VERSIONS", False),
         )

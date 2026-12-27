@@ -11,12 +11,12 @@ from src.collectors.live import (
     process_deleted_messages, process_edited_message, process_new_message, reconcile_source,
     run_live_listen,
 )
-from src.config import ConfigError, Settings
+from src.config import Settings
 from src.database.postgres import LiveState
 
 BASE_ENV = {"TELEGRAM_API_ID": "123456", "TELEGRAM_API_HASH": "test-hash-value"}
 NOW = datetime(2026, 12, 21, 20, 0, tzinfo=timezone.utc)
-UNICODE_TEXT = "سیگنال خرید ✅ LONG BTC Entry 50000 TP1 51000 SL 49000"
+UNICODE_TEXT = "سیگنال خرید ✅ LONG BTC/USDT Entry 50000 TP1 51000 SL 49000"
 
 
 def make_settings(**overrides) -> Settings:
@@ -39,8 +39,8 @@ class FakeLiveDB:
         self.history = {}
         self.events = []
         self.differences = []
+        self.signals = {}
         self.sources = {}
-        self.versions = {}   # (cid, mid) -> list[dict]
         self.live_state = {}  # cid -> dict
         self.commits = 0
         self.rollbacks = 0
@@ -77,44 +77,37 @@ class FakeLiveDB:
                 inserted += 1
         return inserted
 
+    def insert_live_signal(self, row):
+        key = (row["channel_id"], row["message_id"])
+        if key in self.signals:
+            return False
+        self.signals[key] = dict(row, deleted_at=None)
+        return True
+
+    def mark_live_deleted(self, channel_id, message_ids, *, deleted_at):
+        marked = 0
+        for mid in message_ids:
+            mid = int(mid)
+            row = self.messages.get((channel_id, mid))
+            if row is not None:
+                if row.get("deleted_at") is None:
+                    row["deleted_at"] = deleted_at
+                marked += 1
+            sig = self.signals.get((channel_id, mid))
+            if sig is not None and sig.get("deleted_at") is None:
+                sig["deleted_at"] = deleted_at
+        return marked
+
+    def list_live_message_ids(self, channel_id, *, after_id, upto_id):
+        return sorted(mid for (cid, mid), row in self.messages.items()
+                      if cid == channel_id and after_id < mid <= upto_id
+                      and row.get("deleted_at") is None)
+
     def add_live_event(self, channel_id, message_id, **kwargs):
         self.events.append(dict(channel_id=channel_id, message_id=message_id, **kwargs))
 
     def record_history_difference(self, channel_id, message_id, **kwargs):
         self.differences.append(dict(channel_id=channel_id, message_id=message_id, **kwargs))
-
-    def update_message_content(self, channel_id, message_id, *, text, edited_at):
-        row = self.messages.get((channel_id, message_id))
-        if row is None:
-            return 0
-        row["text"] = text
-        if edited_at is not None:
-            row["edited_at"] = edited_at
-        return 1
-
-    def add_message_version(self, channel_id, message_id, *, text, published_at, edited_at,
-                            reason, recorded_at=None):
-        hist = self.versions.setdefault((channel_id, message_id), [])
-        version = (hist[-1]["version"] + 1) if hist else 1
-        hist.append(dict(version=version, text=text, published_at=published_at,
-                         edited_at=edited_at, reason=reason, recorded_at=recorded_at))
-        return version
-
-    def prune_message_versions(self, channel_id, message_id, *, keep_from_version):
-        hist = self.versions.get((channel_id, message_id), [])
-        kept = [v for v in hist if v["version"] >= keep_from_version]
-        removed = len(hist) - len(kept)
-        self.versions[(channel_id, message_id)] = kept
-        return removed
-
-    def mark_messages_deleted(self, channel_id, message_ids, *, deleted_at=None):
-        n = 0
-        for mid in message_ids:
-            row = self.messages.get((channel_id, int(mid)))
-            if row is not None and row["deleted_at"] is None:
-                row["deleted_at"] = deleted_at or NOW
-                n += 1
-        return n
 
     def get_live_state(self, channel_id):
         st = self.live_state.get(channel_id)
@@ -122,24 +115,50 @@ class FakeLiveDB:
             return None
         return LiveState(channel_id=channel_id, **st)
 
-    def upsert_live_state(self, channel_id, *, last_message_id, last_event_at, caught_up_at,
-                          events_total, status, last_error=None):
-        self.live_state[channel_id] = dict(last_message_id=last_message_id, last_event_at=last_event_at,
-                                           caught_up_at=caught_up_at, events_total=events_total,
-                                           status=status, last_error=last_error, updated_at=NOW)
+    def ensure_live_started(self, channel_id, started_at):
+        st = self.live_state.setdefault(channel_id, dict(
+            last_message_id=None, last_event_at=None, caught_up_at=None,
+            events_total=0, status=None, last_error=None, updated_at=NOW,
+            live_started_at=None))
+        if st.get("live_started_at") is None:
+            st["live_started_at"] = started_at
 
-    def message_stats(self, channel_id):
-        rows = [v for (cid, _mid), v in self.messages.items() if cid == channel_id]
-        ids = [mid for (cid, mid) in self.messages if cid == channel_id]
-        return {"count": len(rows), "min_message_id": min(ids) if ids else None,
-                "max_message_id": max(ids) if ids else None,
-                "min_published_at": None, "max_published_at": None}
+    def upsert_live_state(self, channel_id, *, last_message_id, last_event_at, caught_up_at,
+                          events_total, status, last_error=None, live_started_at=None):
+        prev = self.live_state.get(channel_id) or {}
+        self.live_state[channel_id] = dict(
+            last_message_id=last_message_id, last_event_at=last_event_at,
+            caught_up_at=caught_up_at, events_total=events_total,
+            status=status, last_error=last_error, updated_at=NOW,
+            live_started_at=prev.get("live_started_at") or live_started_at)
 
     def ensure_schema(self):
         pass
 
     def upsert_source(self, channel_id, username=None, title=None):
         self.sources[channel_id] = (username, title)
+
+
+def test_live_new_signal_is_stored_in_live_signals_table():
+    db = FakeLiveDB()
+    settings = make_settings()
+    process_new_message(db, 111, make_msg(200, UNICODE_TEXT, date=NOW), settings=settings, now=NOW)
+    row = db.signals[(111, 200)]
+    assert row["symbol"] == "BTC" and row["side"] == "LONG"
+    assert row["entries"] == [50000.0] and row["stop_loss"] == 49000.0
+    assert [t["value"] for t in row["targets"]] == [51000.0]
+
+    # A result update is not stored as a signal.
+    process_new_message(db, 111, make_msg(201, "#BTC/USDT Take-Profit target 1 ✅ Profit: 5%"),
+                        settings=settings, now=NOW)
+    assert (111, 201) not in db.signals
+
+    # A message completed by an edit becomes a live signal as well.
+    process_new_message(db, 111, make_msg(202, "setup pending"), settings=settings, now=NOW)
+    assert (111, 202) not in db.signals
+    process_edited_message(db, 111, make_msg(202, UNICODE_TEXT, date=NOW, edit_date=NOW),
+                           settings=settings, now=NOW)
+    assert (111, 202) in db.signals
 
 
 def test_process_new_message_stores_unicode_and_detects_duplicates():
@@ -177,6 +196,41 @@ def test_edit_and_delete_preserve_first_live_observation():
     assert (111, 9) not in db.messages
     assert [(event["message_id"], event["kind"]) for event in db.events] == [(5, "edit"), (9, "edit"), (5, "delete"), (9, "delete")]
     assert db.events[0]["text"] == "new"
+
+
+def test_delete_event_tags_live_signal_as_deleted():
+    db = FakeLiveDB()
+    process_new_message(db, 111, make_msg(300, UNICODE_TEXT, date=NOW),
+                        settings=make_settings(), now=NOW)
+    assert db.signals[(111, 300)]["deleted_at"] is None
+    process_deleted_messages(db, 111, [300], now=NOW)
+    assert db.messages[(111, 300)]["deleted_at"] == NOW
+    assert db.signals[(111, 300)]["deleted_at"] == NOW
+
+
+def test_reconcile_detects_messages_deleted_during_gap():
+    db = FakeLiveDB()
+    settings = make_settings()
+    db.ensure_live_started(111, NOW - timedelta(hours=1))
+    process_new_message(db, 111, make_msg(11, "kept", date=NOW - timedelta(minutes=5)),
+                        settings=settings, now=NOW)
+    process_new_message(db, 111, make_msg(12, UNICODE_TEXT, date=NOW - timedelta(minutes=4)),
+                        settings=settings, now=NOW)
+    process_new_message(db, 111, make_msg(13, "also kept", date=NOW - timedelta(minutes=3)),
+                        settings=settings, now=NOW)
+    db.live_state[111]["last_message_id"] = 10
+    entity = SimpleNamespace(id=111, username="chan", title="Chan")
+    client = FakeReconcileClient([[
+        make_msg(11, "kept", date=NOW - timedelta(minutes=5)),
+        make_msg(13, "also kept", date=NOW - timedelta(minutes=3)),
+    ]])
+    counts = asyncio.run(reconcile_source(client, db, entity,
+                                          settings=make_settings(live_catch_up_limit=50)))
+    assert counts["deleted"] == 1
+    assert db.messages[(111, 12)]["deleted_at"] is not None
+    assert db.signals[(111, 12)]["deleted_at"] is not None
+    assert db.messages[(111, 11)]["deleted_at"] is None
+    assert [(e["message_id"], e["kind"]) for e in db.events] == [(12, "delete")]
 
 
 def test_history_first_does_not_prevent_live_observation_or_hide_difference():
@@ -229,7 +283,7 @@ def test_reconcile_resumes_from_checkpoint_and_dedupes():
     assert (111, 12) not in db.messages
     assert db.live_state[111]["last_message_id"] == 12
     assert db.live_state[111]["caught_up_at"] is not None
-    assert stats.missed_recovered == 2  # both dated NOW-1s, inside the session window
+    assert stats.missed_recovered == 0  # no monitoring start pinned: rows are history, not session misses
 
     counts2 = asyncio.run(reconcile_source(client, db, entity, settings=settings, stats=stats))
     assert counts2["new"] == 0 and client.calls[1]["min_id"] == 12
@@ -271,10 +325,13 @@ def test_reconcile_recovers_edits_but_not_deletions():
     client = FakeReconcileClient([[make_msg(7, "new text", edit_date=NOW), make_msg(8, "same"), make_msg(10, "fresh")]])
     counts = asyncio.run(reconcile_source(client, db, entity, settings=settings))
     assert counts["edits"] == 1 and counts["new"] == 1 and counts["skipped"] == 1
+    assert counts["deleted"] == 1
     assert db.messages[(111, 7)]["text"] == "old text"
     assert db.history[(111, 7)].text == "new text"
     assert db.differences[0]["history_text"] == "new text"
-    assert db.messages[(111, 9)]["deleted_at"] is None  # deletions are not recoverable from history
+    # text of msg 9 is unrecoverable, but its absence from the gap range tags it deleted
+    assert db.messages[(111, 9)]["deleted_at"] is not None
+    assert (111, 9) not in db.history
     assert db.live_state[111]["last_message_id"] == 10
 
 
@@ -437,15 +494,94 @@ def test_run_loop_native_reconnect_ordering_and_final_reconcile():
     assert stats.new_messages == 1
     assert stats.reconcile_runs == 3  # startup + reconnect + final
     assert stats.native_catch_up_calls == 3  # startup + reconnect + end
-    assert stats.reconcile_new == 2          # msg 50 and 60 recovered
+    assert stats.reconcile_new == 0          # nothing pre-monitoring to add to history
+    assert stats.reconcile_live_new == 2     # msg 50 and 60 recovered into live
     assert stats.reconcile_duplicates == 1   # msg 45 was already stored by the live event
     assert stats.missed_recovered == 2       # 50 and 60 were published during the session
     assert "reconcile:reconnect" in printed[-1] or any("[reconcile:reconnect]" in p for p in printed)
     assert any("[reconcile:final]" in p for p in printed)
     # after reconnect reconcile the checkpoint is 50; after final it is 60
     assert db.live_state[111]["last_message_id"] == 60
-    assert (111, 50) in db.history and (111, 60) in db.history
+    assert db.live_state[111]["live_started_at"] == stats.started_at
+    assert (111, 50) in db.messages and (111, 60) in db.messages
+    assert (111, 50) not in db.history and (111, 60) not in db.history
     assert any("[live] native reconnect finished" in p for p in printed)
+
+
+def test_reconcile_routes_by_monitoring_start():
+    db = FakeLiveDB()
+    started = NOW - timedelta(hours=1)
+    db.ensure_live_started(111, started)
+    db.ensure_live_started(111, NOW)  # never moves once pinned
+    assert db.live_state[111]["live_started_at"] == started
+    db.live_state[111]["last_message_id"] = 10
+    entity = SimpleNamespace(id=111, username="chan", title="Chan")
+    settings = make_settings(live_catch_up_limit=50)
+    stats = LiveStats(started_at=NOW - timedelta(seconds=5))
+    client = FakeReconcileClient([[
+        make_msg(11, "old history", date=NOW - timedelta(hours=2)),
+        make_msg(12, UNICODE_TEXT, date=NOW - timedelta(seconds=2)),
+        make_msg(13, "target hit", date=NOW - timedelta(seconds=1)),
+    ], []])
+    counts = asyncio.run(reconcile_source(client, db, entity, settings=settings, stats=stats,
+                                          session_window=(NOW - timedelta(seconds=5), NOW)))
+    assert counts["new"] == 1 and counts["live_new"] == 2 and counts["skipped"] == 0
+    assert (111, 11) in db.history and (111, 12) not in db.history and (111, 13) not in db.history
+    assert (111, 12) in db.messages and (111, 13) in db.messages and (111, 11) not in db.messages
+    assert (111, 12) in db.signals and (111, 13) not in db.signals
+    assert stats.missed_recovered == 2
+    assert db.live_state[111]["last_message_id"] == 13
+
+    # A live message edited during a gap is recorded as a live edit, not copied to history.
+    client2 = FakeReconcileClient([[make_msg(13, "changed target", date=NOW - timedelta(seconds=1),
+                                             edit_date=NOW)]])
+    counts2 = asyncio.run(reconcile_source(client2, db, entity, settings=settings, stats=stats))
+    assert counts2["new"] == 0 and counts2["live_new"] == 0 and counts2["edits"] == 1
+    assert db.events[-1]["message_id"] == 13 and db.events[-1]["kind"] == "edit"
+    assert db.events[-1]["text"] == "changed target"
+    assert (111, 13) not in db.history and db.messages[(111, 13)]["text"] == "target hit"
+
+
+def test_run_loop_retries_connect_after_native_reconnect_gives_up(monkeypatch):
+    import src.collectors.live as live_module
+
+    monkeypatch.setattr(live_module, "RECONNECT_RETRY_SECONDS", 0.05)
+
+    class FlakyClient(FakeRunClientWithSender):
+        def __init__(self, batches):
+            super().__init__(batches)
+            self.connect_calls = 0
+
+        async def connect(self):
+            self.connect_calls += 1
+            if self.connect_calls == 1:
+                raise ConnectionError("proxy down")
+            self.connected = True
+
+    db = FakeLiveDB()
+    db.messages[(111, 40)] = dict(text="base", published_at=NOW - timedelta(days=1),
+                                  received_at=NOW, edited_at=None, deleted_at=None)
+    entity = SimpleNamespace(id=111, username="allowed", title="Allowed")
+    client = FlakyClient([[]])
+    printed = []
+    settings = make_settings(live_catch_up_interval=0.0)
+    collector = LiveCollector(client, db, settings, {111: entity}, {111: "@allowed"}, print_fn=printed.append)
+
+    async def scenario():
+        async def actor():
+            await asyncio.sleep(0.05)
+            client.connected = False
+        asyncio.create_task(actor())
+        return await collector.run(duration=0.8)
+
+    stats = asyncio.run(scenario())
+
+    assert client.connect_calls >= 2
+    assert stats.reconnects == 1
+    assert stats.native_catch_up_calls == 3  # startup + restored + final
+    assert stats.reconcile_runs == 3  # startup + reconnect + final
+    assert any("[live] connection restored" in p for p in printed)
+    assert any("[error] reconnect failed" in p for p in printed)
 
 
 class FakeMemberClient(FakeRunClientWithSender):
@@ -507,20 +643,12 @@ def test_run_live_listen_resolves_sources_and_reports_resolution_errors():
     assert db.sources[777] == ("ok", "Ok")
 
 
-def test_live_settings_parsing_and_bool_validation():
+def test_live_settings_parsing():
     default_settings = Settings.from_env(environ=dict(BASE_ENV))
     assert default_settings.live_catch_up_interval == 0.0  # periodic reconciliation disabled by default
-    assert default_settings.live_keep_previous_versions is False
     env = dict(BASE_ENV, LIVE_LISTEN_SECONDS="90", LIVE_CATCH_UP_LIMIT="40",
-               LIVE_CATCH_UP_INTERVAL="5.5", LIVE_KEEP_PREVIOUS_VERSIONS="yes")
+               LIVE_CATCH_UP_INTERVAL="5.5")
     settings = Settings.from_env(environ=env)
     assert settings.live_listen_seconds == 90
     assert settings.live_catch_up_limit == 40
     assert settings.live_catch_up_interval == 5.5
-    assert settings.live_keep_previous_versions is True
-    try:
-        Settings.from_env(environ=dict(BASE_ENV, LIVE_KEEP_PREVIOUS_VERSIONS="maybe"))
-        raised = False
-    except ConfigError:
-        raised = True
-    assert raised

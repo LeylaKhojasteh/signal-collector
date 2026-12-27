@@ -9,9 +9,9 @@ import asyncio
 import getpass
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, AsyncIterator, Iterable, Sequence
+from typing import Any, Iterable
 
-from telethon import TelegramClient, errors
+from telethon import TelegramClient
 from telethon.errors import FloodWaitError, SessionPasswordNeededError
 
 from src.config import Settings

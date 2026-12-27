@@ -6,6 +6,7 @@
 - Run tests after code changes and report actual results, assumptions, errors, and limitations honestly.
 - Keep terminal and CLI output in English ASCII; explain important technical decisions in Persian.
 - Do not push to Git or modify unrelated files.
+- Never create a Git commit without explicit permission from the user in the conversation; the user prefers fewer, larger (major) commits over small incremental ones.
 - Never send confidential source data or credentials to AI services.
 - Do not commit credentials, session files, logs, or temporary artifacts; commit only meaningful completed work.
 - Run Python with the project's .venv or uv. Preserve original Unicode message content in storage.

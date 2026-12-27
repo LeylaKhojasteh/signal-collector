@@ -1,7 +1,8 @@
-"""Collect live Telegram updates and store history recovery separately.
+"""Collect live Telegram updates and reconcile missed messages after reconnect.
 
 The first received new-message event is preserved as an observation. Edits and
- deletions are recorded separately. History reconciliation never writes live data.
+deletions are recorded separately. Reconciliation puts messages published before
+a channel's monitoring start into history and post-start messages into live tables.
 Telethon catch-up can deliver delayed updates; receipt does not prove originality.
 """
 from __future__ import annotations
@@ -19,10 +20,12 @@ from telethon.tl.types import InputPeerSelf
 from src.collectors.telegram import describe_error
 from src.config import Settings
 from src.database.postgres import MessageRow
+from src.extraction.pipeline import store_live_signal
 
 MAX_LATENCY_SAMPLES = 5000
 TICK_SECONDS = 0.25
 MAX_RECONCILE_PAGES = 100
+RECONNECT_RETRY_SECONDS = 10.0
 
 
 @dataclass
@@ -39,11 +42,13 @@ class LiveStats:
     # --- history reconciliation ---
     reconcile_runs: int = 0
     reconcile_new: int = 0
+    reconcile_live_new: int = 0
     reconcile_edits: int = 0
     reconcile_duplicates: int = 0
     reconcile_errors: int = 0
     reconcile_phase_recovered: dict[str, int] = field(default_factory=dict)
     missed_recovered: int = 0
+    missed_deleted: int = 0
     # --- connection / native catch_up ---
     native_catch_up_calls: int = 0
     reconnects: int = 0
@@ -137,7 +142,7 @@ def _touch_live_state(
     status: str = "ok",
     last_error: str | None = None,
 ) -> None:
-    """Update live_state. ``checkpoint_id`` moves the recovery checkpoint (reconcile only)."""
+    """Update recovery_state. ``checkpoint_id`` moves the recovery checkpoint (reconcile only)."""
     now = now or _utcnow()
     state = db.get_live_state(channel_id)
     prev_last = state.last_message_id if state is not None else None
@@ -160,6 +165,7 @@ def _touch_live_state(
         events_total=events_total,
         status=status,
         last_error=last_error,
+        live_started_at=state.live_started_at if state is not None else None,
     )
 
 
@@ -174,6 +180,7 @@ def _mark_live_error(db: Any, channel_id: int, error: str) -> None:
             events_total=state.events_total if state else 0,
             status="error",
             last_error=error,
+            live_started_at=state.live_started_at if state else None,
         )
         db.commit()
     except Exception:  # noqa: BLE001 - best effort
@@ -223,6 +230,7 @@ def process_new_message(
                                      history_published_at=historical.get("published_at"),
                                      live_edited_at=row.edited_at,
                                      history_edited_at=historical.get("edited_at"))
+    store_live_signal(db, channel_id, mid, row.text, row.published_at)
     _touch_live_state(db, channel_id, checkpoint_id=checkpoint, event_at=now, now=now, add_events=1)
     db.commit()
     if stats is not None and reason == "new":
@@ -256,6 +264,7 @@ def process_edited_message(
     db.add_live_event(channel_id, mid, kind="edit", text=text,
                       published_at=getattr(msg, "date", None), edited_at=edited_at,
                       recorded_at=now)
+    store_live_signal(db, channel_id, mid, text, getattr(msg, "date", None))
 
     _touch_live_state(db, channel_id, checkpoint_id=checkpoint, event_at=now, now=now, add_events=1)
     db.commit()
@@ -276,10 +285,8 @@ def process_deleted_messages(
     ids = [int(i) for i in deleted_ids]
     if not ids:
         return 0
-    marked = 0
+    marked = db.mark_live_deleted(channel_id, ids, deleted_at=now)
     for mid in ids:
-        if db.get_live_message(channel_id, mid) is not None:
-            marked += 1
         db.add_live_event(channel_id, mid, kind="delete", text=None,
                           published_at=None, edited_at=None, recorded_at=now)
     _touch_live_state(db, channel_id, checkpoint_id=None, event_at=now, now=now, add_events=len(ids))
@@ -311,11 +318,13 @@ async def reconcile_source(
         baseline: int | None = state.last_message_id
     else:
         baseline = None
+    live_started_at = state.live_started_at if state is not None else None
     cap = int(limit or settings.live_catch_up_limit)
     counts: dict[str, Any] = {
-        "new": 0, "edits": 0, "skipped": 0, "processed": 0,
+        "new": 0, "live_new": 0, "edits": 0, "skipped": 0, "deleted": 0, "processed": 0,
         "pages": 0, "last_id": baseline, "truncated": False,
     }
+    seen_ids: set[int] = set()
     current = baseline
     try:
         if baseline is None:
@@ -329,29 +338,46 @@ async def reconcile_source(
         async def handle_message(msg: Any, now: datetime) -> None:
             nonlocal current
             mid = int(msg.id)
+            seen_ids.add(mid)
+            published = getattr(msg, "date", None)
             existing = db.get_live_message(channel_id, mid)
             row = MessageRow(channel_id=channel_id, message_id=mid, text=_message_text(msg),
-                             published_at=getattr(msg, "date", None), received_at=now,
+                             published_at=published, received_at=now,
                              edited_at=getattr(msg, "edit_date", None))
-            inserted = db.insert_history_messages([row], origin="reconciliation")
-            if existing is not None and (existing.get("text") != row.text
-                    or existing.get("edited_at") != row.edited_at
-                    or existing.get("published_at") != row.published_at):
-                db.record_history_difference(channel_id, mid, live_text=existing.get("text"),
-                                             history_text=row.text, observed_at=now,
-                                             live_published_at=existing.get("published_at"),
-                                             history_published_at=row.published_at,
-                                             live_edited_at=existing.get("edited_at"),
-                                             history_edited_at=row.edited_at)
-                counts["edits"] += 1
-            elif inserted and existing is None:
-                counts["new"] += 1
-                if session_window is not None and stats is not None:
-                    pub = getattr(msg, "date", None)
-                    if pub is not None and session_window[0] <= pub <= session_window[1]:
+            if live_started_at is not None and published is not None and published >= live_started_at:
+                # Published while monitoring: recovered messages belong to the live dataset.
+                if existing is None:
+                    db.insert_live_message(row)
+                    store_live_signal(db, channel_id, mid, row.text, published)
+                    counts["live_new"] += 1
+                    if (session_window is not None and stats is not None
+                            and session_window[0] <= published <= session_window[1]):
                         stats.missed_recovered += 1
+                elif (existing.get("text") != row.text
+                        or existing.get("edited_at") != row.edited_at
+                        or existing.get("published_at") != row.published_at):
+                    db.add_live_event(channel_id, mid, kind="edit", text=row.text,
+                                      published_at=row.published_at,
+                                      edited_at=row.edited_at or now, recorded_at=now)
+                    counts["edits"] += 1
+                else:
+                    counts["skipped"] += 1
             else:
-                counts["skipped"] += 1
+                inserted = db.insert_history_messages([row], origin="reconciliation")
+                if existing is not None and (existing.get("text") != row.text
+                        or existing.get("edited_at") != row.edited_at
+                        or existing.get("published_at") != row.published_at):
+                    db.record_history_difference(channel_id, mid, live_text=existing.get("text"),
+                                                 history_text=row.text, observed_at=now,
+                                                 live_published_at=existing.get("published_at"),
+                                                 history_published_at=row.published_at,
+                                                 live_edited_at=existing.get("edited_at"),
+                                                 history_edited_at=row.edited_at)
+                    counts["edits"] += 1
+                elif inserted and existing is None:
+                    counts["new"] += 1
+                else:
+                    counts["skipped"] += 1
             _touch_live_state(db, channel_id, checkpoint_id=mid, event_at=None, now=now)
             db.commit()
             counts["last_id"] = mid if counts["last_id"] is None else max(int(counts["last_id"]), mid)
@@ -378,6 +404,21 @@ async def reconcile_source(
                     await handle_message(msg, _utcnow())
                 if got < cap:
                     break
+        if baseline is not None and not counts["truncated"] and counts["last_id"] is not None:
+            # Anything stored live inside the scanned range that Telegram no longer returns
+            # was deleted while we were disconnected.
+            missing = [
+                mid for mid in db.list_live_message_ids(
+                    channel_id, after_id=int(baseline), upto_id=int(counts["last_id"]))
+                if mid not in seen_ids
+            ]
+            if missing:
+                now = _utcnow()
+                db.mark_live_deleted(channel_id, missing, deleted_at=now)
+                for mid in missing:
+                    db.add_live_event(channel_id, mid, kind="delete", text=None,
+                                      published_at=None, edited_at=None, recorded_at=now)
+                counts["deleted"] = len(missing)
         _touch_live_state(
             db, channel_id, checkpoint_id=counts["last_id"], event_at=None,
             now=_utcnow(), add_events=0, caught_up=True,
@@ -559,15 +600,18 @@ class LiveCollector:
             self.stats.reconcile_runs += 1
             if counts is not None:
                 self.stats.reconcile_new += counts["new"]
+                self.stats.reconcile_live_new += counts["live_new"]
                 self.stats.reconcile_edits += counts["edits"]
                 self.stats.reconcile_duplicates += counts["skipped"]
+                self.stats.missed_deleted += counts["deleted"]
                 self.stats.reconcile_phase_recovered[phase] = (
                     self.stats.reconcile_phase_recovered.get(phase, 0) + counts["new"]
                 )
                 total_new += counts["new"]
                 self.print_fn(
-                    f"[reconcile:{phase}] {label}: new={counts['new']} edits={counts['edits']}"
-                    f" skipped={counts['skipped']} pages={counts['pages']}"
+                    f"[reconcile:{phase}] {label}: new={counts['new']}"
+                    f" live_new={counts['live_new']} edits={counts['edits']}"
+                    f" skipped={counts['skipped']} deleted={counts['deleted']} pages={counts['pages']}"
                     f" last_id={counts['last_id']} truncated={counts['truncated']}"
                     f" api={max(0, self.api.count - before)}"
                 )
@@ -577,6 +621,8 @@ class LiveCollector:
         """Listen for ``duration`` seconds (0 or negative = until cancelled)."""
         # Handlers MUST be registered before catch_up() so recovered updates dispatch to them.
         self.register_handlers()
+        for channel_id in self.entities:
+            self.db.ensure_live_started(channel_id, self.stats.started_at)
         await self.check_memberships()
         await self.native_catch_up()
         await self.reconcile_all("startup")
@@ -602,14 +648,29 @@ class LiveCollector:
 
             if not self.client.is_connected():
                 self.stats.disconnected_events += 1
-                self.print_fn("[live] connection not active; waiting for connection...")
+                self.print_fn("[live] connection not active; trying to reconnect...")
                 reconnected = False
+                next_attempt = time.monotonic()
                 while deadline is None or time.monotonic() < deadline:
                     if self.client.is_connected():
                         reconnected = True
                         break
+                    if time.monotonic() >= next_attempt:
+                        delay = RECONNECT_RETRY_SECONDS
+                        try:
+                            await self.client.connect()
+                        except Exception as exc:  # noqa: BLE001 - retry until deadline
+                            self.stats.errors.append(f"reconnect: {describe_error(exc)}")
+                            self.print_fn(f"[error] reconnect failed: {describe_error(exc)}")
+                            if isinstance(exc, errors.FloodWaitError):
+                                delay = max(delay, float(getattr(exc, "seconds", 0) or 0))
+                        next_attempt = time.monotonic() + delay
+                        if self.client.is_connected():
+                            reconnected = True
+                            break
+                    wait_for = min(1.0, max(0.05, next_attempt - time.monotonic()))
                     try:
-                        await asyncio.wait_for(self._reconnected.wait(), timeout=1.0)
+                        await asyncio.wait_for(self._reconnected.wait(), timeout=wait_for)
                     except asyncio.TimeoutError:
                         pass
                     else:

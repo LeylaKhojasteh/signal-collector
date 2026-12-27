@@ -1,14 +1,17 @@
 """PostgreSQL persistence layer for Signal Collector (psycopg 3, plain SQL).
 
-Tables: sources, messages, sync_state. No ORM, no migrations tooling yet.
+Tables: sources, history_messages, history_signals, live_messages, live_signals,
+live_events, history_differences, recovery_state and history_sync_state.
+No ORM and no migrations tooling yet.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable
 
 import psycopg
+from psycopg.types.json import Jsonb
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS live_messages (
@@ -48,58 +51,62 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     """
-    CREATE TABLE IF NOT EXISTS messages (
+    CREATE TABLE IF NOT EXISTS history_signals (
         id BIGSERIAL PRIMARY KEY,
         channel_id BIGINT NOT NULL,
         message_id BIGINT NOT NULL,
-        text TEXT,
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL,
+        entry_type TEXT NOT NULL,
+        entries JSONB NOT NULL DEFAULT '[]'::jsonb,
+        entry_note TEXT,
+        stop_loss DOUBLE PRECISION NOT NULL,
+        stop_note TEXT,
+        extra_stops JSONB NOT NULL DEFAULT '[]'::jsonb,
+        targets JSONB NOT NULL DEFAULT '[]'::jsonb,
+        target_note TEXT,
+        leverage TEXT,
+        confidence DOUBLE PRECISION NOT NULL,
+        warnings JSONB NOT NULL DEFAULT '[]'::jsonb,
+        source_text TEXT,
         published_at TIMESTAMPTZ,
-        received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        edited_at TIMESTAMPTZ,
-        deleted_at TIMESTAMPTZ,
+        parser_version TEXT NOT NULL,
+        extracted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         UNIQUE (channel_id, message_id)
     )
     """,
-    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
-    "CREATE INDEX IF NOT EXISTS idx_messages_channel_published ON messages (channel_id, published_at)",
+    "CREATE INDEX IF NOT EXISTS idx_history_signals_channel_published ON history_signals (channel_id, published_at)",
+    "ALTER TABLE history_signals ADD COLUMN IF NOT EXISTS extra_stops JSONB NOT NULL DEFAULT '[]'::jsonb",
     """
-    CREATE TABLE IF NOT EXISTS message_versions (
+    CREATE TABLE IF NOT EXISTS live_signals (
         id BIGSERIAL PRIMARY KEY,
         channel_id BIGINT NOT NULL,
         message_id BIGINT NOT NULL,
-        version INT NOT NULL,
-        text TEXT,
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL,
+        entry_type TEXT NOT NULL,
+        entries JSONB NOT NULL DEFAULT '[]'::jsonb,
+        entry_note TEXT,
+        stop_loss DOUBLE PRECISION NOT NULL,
+        stop_note TEXT,
+        extra_stops JSONB NOT NULL DEFAULT '[]'::jsonb,
+        targets JSONB NOT NULL DEFAULT '[]'::jsonb,
+        target_note TEXT,
+        leverage TEXT,
+        confidence DOUBLE PRECISION NOT NULL,
+        warnings JSONB NOT NULL DEFAULT '[]'::jsonb,
+        source_text TEXT,
         published_at TIMESTAMPTZ,
-        edited_at TIMESTAMPTZ,
-        recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        reason TEXT NOT NULL,
-        UNIQUE (channel_id, message_id, version)
+        parser_version TEXT NOT NULL,
+        extracted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (channel_id, message_id)
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_message_versions_channel_message ON message_versions (channel_id, message_id)",
-    """
-    CREATE TABLE IF NOT EXISTS sync_state (
-        channel_id BIGINT PRIMARY KEY,
-        oldest_collected_id BIGINT,
-        newest_collected_id BIGINT,
-        total_collected BIGINT NOT NULL DEFAULT 0,
-        last_synced_at TIMESTAMPTZ,
-        status TEXT,
-        last_error TEXT
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS live_state (
-        channel_id BIGINT PRIMARY KEY,
-        last_message_id BIGINT,
-        last_event_at TIMESTAMPTZ,
-        caught_up_at TIMESTAMPTZ,
-        events_total BIGINT NOT NULL DEFAULT 0,
-        status TEXT,
-        last_error TEXT,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-    )
-    """,
+    "CREATE INDEX IF NOT EXISTS idx_live_signals_channel_published ON live_signals (channel_id, published_at)",
+    "ALTER TABLE live_signals ADD COLUMN IF NOT EXISTS extra_stops JSONB NOT NULL DEFAULT '[]'::jsonb",
+    "ALTER TABLE recovery_state ADD COLUMN IF NOT EXISTS live_started_at TIMESTAMPTZ",
+    "ALTER TABLE live_messages ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+    "ALTER TABLE live_signals ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
 )
 
 
@@ -134,6 +141,7 @@ class LiveState:
     status: str | None
     last_error: str | None
     updated_at: datetime | None
+    live_started_at: datetime | None = None
 
 
 class Database:
@@ -215,6 +223,38 @@ class Database:
             row = cur.fetchone()
         return {"text": row[0], "edited_at": row[1], "published_at": row[2]} if row else None
 
+    def mark_live_deleted(self, channel_id: int, message_ids: Iterable[int], *,
+                          deleted_at: datetime) -> int:
+        """Tag live messages and their signals as deleted; return how many live messages exist."""
+        ids = [int(i) for i in message_ids]
+        if not ids:
+            return 0
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """UPDATE live_messages SET deleted_at = COALESCE(deleted_at, %s)
+                   WHERE channel_id = %s AND message_id = ANY(%s)""",
+                (deleted_at, channel_id, ids),
+            )
+            marked = int(cur.rowcount or 0)
+            cur.execute(
+                """UPDATE live_signals SET deleted_at = COALESCE(deleted_at, %s)
+                   WHERE channel_id = %s AND message_id = ANY(%s)""",
+                (deleted_at, channel_id, ids),
+            )
+        return marked
+
+    def list_live_message_ids(self, channel_id: int, *, after_id: int, upto_id: int) -> list[int]:
+        """Non-deleted live message ids in (after_id, upto_id] for gap deletion detection."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """SELECT message_id FROM live_messages
+                   WHERE channel_id = %s AND message_id > %s AND message_id <= %s
+                     AND deleted_at IS NULL
+                   ORDER BY message_id""",
+                (channel_id, after_id, upto_id),
+            )
+            return [int(r[0]) for r in cur.fetchall()]
+
     def add_live_event(self, channel_id: int, message_id: int, *, kind: str,
                        text: str | None, published_at: datetime | None,
                        edited_at: datetime | None, recorded_at: datetime) -> None:
@@ -236,6 +276,89 @@ class Database:
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (channel_id, message_id, live_text, history_text, live_published_at,
                  history_published_at, live_edited_at, history_edited_at, observed_at))
+
+    # --- signals --------------------------------------------------------
+    _SIGNAL_INSERT_SQL = (
+        "INSERT INTO {table} (channel_id, message_id, symbol, side, entry_type, entries, entry_note,"
+        "stop_loss, stop_note, extra_stops, targets, target_note, leverage, confidence, warnings, source_text,"
+        " published_at, parser_version)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+        " ON CONFLICT (channel_id, message_id) DO NOTHING"
+    )
+
+    @staticmethod
+    def _signal_params(row: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            row["channel_id"], row["message_id"], row["symbol"], row["side"], row["entry_type"],
+            Jsonb(row.get("entries") or []), row.get("entry_note"), row["stop_loss"],
+            row.get("stop_note"), Jsonb(row.get("extra_stops") or []),
+            Jsonb(row.get("targets") or []), row.get("target_note"),
+            row.get("leverage"), row["confidence"], Jsonb(row.get("warnings") or []),
+            row.get("source_text"), row.get("published_at"), row["parser_version"],
+        )
+
+    def _insert_signals(self, table: str, rows: Iterable[dict[str, Any]]) -> int:
+        inserted = 0
+        sql = self._SIGNAL_INSERT_SQL.format(table=table)
+        with self.conn.cursor() as cur:
+            for row in rows:
+                cur.execute(sql, self._signal_params(row))
+                inserted += int(cur.rowcount or 0)
+        return inserted
+
+    def insert_history_signals(self, rows: Iterable[dict[str, Any]]) -> int:
+        return self._insert_signals("history_signals", rows)
+
+    def insert_live_signal(self, row: dict[str, Any]) -> bool:
+        return self._insert_signals("live_signals", [row]) > 0
+
+    def insert_live_signals(self, rows: Iterable[dict[str, Any]]) -> int:
+        return self._insert_signals("live_signals", rows)
+
+    def list_unprocessed_history_messages(self, channel_id: int | None = None) -> list[dict[str, Any]]:
+        sql = """SELECT m.channel_id, m.message_id, m.text, m.published_at
+            FROM history_messages m
+            LEFT JOIN history_signals s
+              ON s.channel_id = m.channel_id AND s.message_id = m.message_id
+            WHERE s.id IS NULL AND m.text IS NOT NULL AND m.text <> ''"""
+        params: list[Any] = []
+        if channel_id is not None:
+            sql += " AND m.channel_id = %s"
+            params.append(channel_id)
+        sql += " ORDER BY m.channel_id, m.message_id"
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            return [
+                {"channel_id": r[0], "message_id": r[1], "text": r[2], "published_at": r[3]}
+                for r in cur.fetchall()
+            ]
+
+    def list_unprocessed_live_messages(self, channel_id: int | None = None) -> list[dict[str, Any]]:
+        sql = """SELECT m.channel_id, m.message_id, m.text, m.published_at
+            FROM live_messages m
+            LEFT JOIN live_signals s
+              ON s.channel_id = m.channel_id AND s.message_id = m.message_id
+            WHERE s.id IS NULL AND m.text IS NOT NULL AND m.text <> ''
+              AND m.deleted_at IS NULL"""
+        params: list[Any] = []
+        if channel_id is not None:
+            sql += " AND m.channel_id = %s"
+            params.append(channel_id)
+        sql += " ORDER BY m.channel_id, m.message_id"
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            return [
+                {"channel_id": r[0], "message_id": r[1], "text": r[2], "published_at": r[3]}
+                for r in cur.fetchall()
+            ]
+
+    def signal_totals(self) -> dict[str, int]:
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM history_signals")
+            history = int(cur.fetchone()[0])
+            cur.execute("SELECT count(*) FROM live_signals")
+            live = int(cur.fetchone()[0])
+        return {"history_signals": history, "live_signals": live}
 
     # --- sources --------------------------------------------------------
     def upsert_source(self, channel_id: int, username: str | None = None, title: str | None = None) -> None:
@@ -260,7 +383,7 @@ class Database:
                 for row in cur.fetchall()
             ]
 
-    # --- sync_state -----------------------------------------------------
+    # --- history_sync_state ---------------------------------------------
     def get_sync_state(self, channel_id: int) -> SyncState | None:
         with self.conn.cursor() as cur:
             cur.execute(
@@ -314,42 +437,6 @@ class Database:
             )
 
     # --- messages -------------------------------------------------------
-    def insert_messages(self, rows: Iterable[MessageRow]) -> int:
-        """Insert rows, silently skipping duplicates. Returns number of new rows."""
-        inserted = 0
-        with self.conn.cursor() as cur:
-            for row in rows:
-                cur.execute(
-                    """
-                    INSERT INTO messages (channel_id, message_id, text, published_at, received_at, edited_at)
-                    VALUES (%s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (channel_id, message_id) DO NOTHING
-                    """,
-                    (row.channel_id, row.message_id, row.text, row.published_at,
-                     row.received_at, row.edited_at),
-                )
-                if cur.rowcount and cur.rowcount > 0:
-                    inserted += int(cur.rowcount)
-        return inserted
-
-    def message_stats(self, channel_id: int) -> dict[str, Any]:
-        with self.conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT count(*), min(message_id), max(message_id), min(published_at), max(published_at)
-                FROM messages WHERE channel_id = %s
-                """,
-                (channel_id,),
-            )
-            row = cur.fetchone()
-        return {
-            "count": int(row[0] or 0),
-            "min_message_id": row[1],
-            "max_message_id": row[2],
-            "min_published_at": row[3],
-            "max_published_at": row[4],
-        }
-
     def history_stats(self, channel_id: int) -> dict[str, Any]:
         with self.conn.cursor() as cur:
             cur.execute(
@@ -369,101 +456,12 @@ class Database:
         }
 
     # --- live collector helpers ----------------------------------------
-    def insert_message(self, row: MessageRow) -> bool:
-        """Insert a single row; returns True only when it was new."""
-        return self.insert_messages([row]) == 1
-
-    def get_message(self, channel_id: int, message_id: int) -> dict[str, Any] | None:
-        with self.conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT text, published_at, received_at, edited_at, deleted_at
-                FROM messages WHERE channel_id = %s AND message_id = %s
-                """,
-                (channel_id, message_id),
-            )
-            row = cur.fetchone()
-        if row is None:
-            return None
-        return {"text": row[0], "published_at": row[1], "received_at": row[2],
-                "edited_at": row[3], "deleted_at": row[4]}
-
-    def add_message_version(
-        self,
-        channel_id: int,
-        message_id: int,
-        *,
-        text: str | None,
-        published_at: datetime | None,
-        edited_at: datetime | None,
-        reason: str,
-        recorded_at: datetime | None = None,
-    ) -> int:
-        """Append a new version row for the message and return its version number."""
-        with self.conn.cursor() as cur:
-            cur.execute(
-                "SELECT COALESCE(MAX(version), 0) FROM message_versions WHERE channel_id = %s AND message_id = %s",
-                (channel_id, message_id),
-            )
-            version = int(cur.fetchone()[0]) + 1
-            cur.execute(
-                """
-                INSERT INTO message_versions (channel_id, message_id, version, text,
-                                              published_at, edited_at, recorded_at, reason)
-                VALUES (%s, %s, %s, %s, %s, %s, COALESCE(%s, now()), %s)
-                ON CONFLICT (channel_id, message_id, version) DO NOTHING
-                """,
-                (channel_id, message_id, version, text, published_at, edited_at, recorded_at, reason),
-            )
-        return version
-
-    def prune_message_versions(self, channel_id: int, message_id: int, *, keep_from_version: int) -> int:
-        """Remove older versions (< keep_from_version). Used unless the user authorized keeping them."""
-        with self.conn.cursor() as cur:
-            cur.execute(
-                """
-                DELETE FROM message_versions
-                WHERE channel_id = %s AND message_id = %s AND version < %s
-                """,
-                (channel_id, message_id, keep_from_version),
-            )
-            return int(cur.rowcount or 0)
-
-    def update_message_content(
-        self, channel_id: int, message_id: int, *, text: str | None, edited_at: datetime | None
-    ) -> int:
-        with self.conn.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE messages SET text = %s, edited_at = COALESCE(%s, edited_at)
-                WHERE channel_id = %s AND message_id = %s
-                """,
-                (text, edited_at, channel_id, message_id),
-            )
-            return int(cur.rowcount or 0)
-
-    def mark_messages_deleted(
-        self, channel_id: int, message_ids: Sequence[int], *, deleted_at: datetime | None = None
-    ) -> int:
-        ids = [int(mid) for mid in message_ids]
-        if not ids:
-            return 0
-        with self.conn.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE messages SET deleted_at = COALESCE(deleted_at, %s, now())
-                WHERE channel_id = %s AND message_id = ANY(%s)
-                """,
-                (deleted_at, channel_id, ids),
-            )
-            return int(cur.rowcount or 0)
-
     def get_live_state(self, channel_id: int) -> LiveState | None:
         with self.conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT channel_id, last_message_id, last_event_at, caught_up_at,
-                       events_total, status, last_error, updated_at
+                       events_total, status, last_error, updated_at, live_started_at
                 FROM recovery_state WHERE channel_id = %s
                 """,
                 (channel_id,),
@@ -480,7 +478,21 @@ class Database:
             status=row[5],
             last_error=row[6],
             updated_at=row[7],
+            live_started_at=row[8],
         )
+
+    def ensure_live_started(self, channel_id: int, started_at: datetime) -> None:
+        """Pin the monitoring start for a channel once; later runs never move it."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO recovery_state (channel_id, live_started_at)
+                VALUES (%s, %s)
+                ON CONFLICT (channel_id) DO UPDATE SET
+                    live_started_at = COALESCE(recovery_state.live_started_at, EXCLUDED.live_started_at)
+                """,
+                (channel_id, started_at),
+            )
 
     def upsert_live_state(
         self,
@@ -492,13 +504,14 @@ class Database:
         events_total: int,
         status: str,
         last_error: str | None = None,
+        live_started_at: datetime | None = None,
     ) -> None:
         with self.conn.cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO recovery_state (channel_id, last_message_id, last_event_at, caught_up_at,
-                                        events_total, status, last_error, updated_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, now())
+                                        events_total, status, last_error, updated_at, live_started_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, now(), %s)
                 ON CONFLICT (channel_id) DO UPDATE SET
                     last_message_id = EXCLUDED.last_message_id,
                     last_event_at = EXCLUDED.last_event_at,
@@ -506,10 +519,11 @@ class Database:
                     events_total = EXCLUDED.events_total,
                     status = EXCLUDED.status,
                     last_error = EXCLUDED.last_error,
-                    updated_at = now()
+                    updated_at = now(),
+                    live_started_at = COALESCE(recovery_state.live_started_at, EXCLUDED.live_started_at)
                 """,
                 (channel_id, last_message_id, last_event_at, caught_up_at,
-                 events_total, status, last_error),
+                 events_total, status, last_error, live_started_at),
             )
 
     # --- reporting ------------------------------------------------------
@@ -525,16 +539,10 @@ class Database:
             differences = int(cur.fetchone()[0])
             cur.execute("SELECT count(*) FROM sources")
             sources = int(cur.fetchone()[0])
-            cur.execute("SELECT count(*) FROM messages")
-            messages = int(cur.fetchone()[0])
-            cur.execute("SELECT count(*) FROM messages WHERE deleted_at IS NOT NULL")
-            deleted = int(cur.fetchone()[0])
-            cur.execute("SELECT count(*) FROM message_versions")
-            versions = int(cur.fetchone()[0])
-            cur.execute("SELECT count(*) FROM sync_state")
-            states = int(cur.fetchone()[0])
-            cur.execute("SELECT count(*) FROM live_state")
-            live_states = int(cur.fetchone()[0])
+            cur.execute("SELECT count(*) FROM history_signals")
+            history_signals = int(cur.fetchone()[0])
+            cur.execute("SELECT count(*) FROM live_signals")
+            live_signals = int(cur.fetchone()[0])
             cur.execute("SELECT pg_database_size(current_database())")
             db_size = int(cur.fetchone()[0])
             cur.execute(
@@ -552,11 +560,8 @@ class Database:
             "live_events": live_events,
             "history_differences": differences,
             "sources": sources,
-            "messages": messages,
-            "deleted_messages": deleted,
-            "message_versions": versions,
-            "sync_states": states,
-            "live_states": live_states,
+            "history_signals": history_signals,
+            "live_signals": live_signals,
             "db_size_bytes": db_size,
             "table_sizes_bytes": tables,
         }

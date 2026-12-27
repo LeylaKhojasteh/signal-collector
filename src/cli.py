@@ -17,6 +17,7 @@ from src.collectors.history import CollectResult, collect_history
 from src.config import ConfigError, Settings
 from src.database import bootstrap as db_bootstrap
 from src.database.postgres import Database
+from src.extraction.pipeline import ExtractionStats, extract_history_signals, extract_live_signals
 
 
 def _fmt_dt(value: datetime | None) -> str:
@@ -75,10 +76,8 @@ def format_db_totals(totals: dict[str, Any]) -> str:
     lines = [
         f"Separated data: live={totals.get('live_messages', 0)} | history={totals.get('history_messages', 0)}"
         f" | live events={totals.get('live_events', 0)} | differences={totals.get('history_differences', 0)}",
-        f"Database: {totals['sources']} sources | {totals['messages']} legacy messages (origin unknown) | "
-        f"{totals['sync_states']} legacy sync_state rows | total size: {_fmt_bytes(totals['db_size_bytes'])}",
-        f"  message_versions: {totals.get('message_versions', 0)} | deleted messages: "
-        f"{totals.get('deleted_messages', 0)} | live_state rows: {totals.get('live_states', 0)}",
+        f"Signals: history={totals.get('history_signals', 0)} | live={totals.get('live_signals', 0)}",
+        f"Database: {totals['sources']} sources | total size: {_fmt_bytes(totals['db_size_bytes'])}",
     ]
     table_sizes = totals.get("table_sizes_bytes") or {}
     if table_sizes:
@@ -100,19 +99,22 @@ def format_live_summary(stats: tg_live.LiveStats) -> str:
         f"  Live delivery: new={stats.new_messages} | edited={stats.edited_messages}"
         f" | deleted_events={stats.deleted_events} (marked={stats.deleted_messages_marked})"
         f" | live_duplicates={stats.duplicates_skipped} | ignored_non_allowed={stats.ignored_events}",
-        (f"  Live receive latency: count=0 (no live new events)"
+        ("  Live receive latency: count=0 (no live new events)"
          if lat["count"] == 0 else
          f"  Live receive latency: count={lat['count']} min={lat['min_s']}s"
          f" avg={lat['avg_s']}s max={lat['max_s']}s"),
         f"  History reconciliation: runs={stats.reconcile_runs} | new={stats.reconcile_new}"
+        f" | live_recovered={stats.reconcile_live_new}"
         f" | edits={stats.reconcile_edits} | duplicates={stats.reconcile_duplicates}"
         f" | errors={stats.reconcile_errors} | by_phase({phases})",
-        f"  Missed during session recovered by reconciliation: {stats.missed_recovered}",
+        f"  Missed during session recovered by reconciliation: {stats.missed_recovered}"
+        f" | live_deleted_on_reconnect={stats.missed_deleted}",
         f"  Native catch_up calls: {stats.native_catch_up_calls} | reconnects={stats.reconnects}"
         f" | inactive_connection_seen={stats.disconnected_events}",
         f"  API requests: total={stats.api_requests_total} | reconcile={stats.api_requests_reconcile}"
         f" | by_type({api_types})",
-        "  Reconciliation covers existing messages/edits only; deletions are not recoverable via history.",
+        "  Reconciliation covers existing messages/edits; deletions are detected only"
+        " for known live ids inside the scanned range.",
     ]
     if stats.membership:
         lines.append("  Membership: " + ", ".join(f"{k}={v}" for k, v in sorted(stats.membership.items())))
@@ -146,6 +148,12 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--port", type=int, default=5432)
     init.add_argument("--admin-user", default="postgres")
     sub.add_parser("db-stats", help="Show database counts and sizes")
+    extract = sub.add_parser(
+        "extract-signals",
+        help="Extract complete signals from stored history/live messages into signal tables",
+    )
+    extract.add_argument("--kind", choices=("history", "live", "all"), default="all")
+    extract.add_argument("--channel-id", type=int, default=None)
     collect = sub.add_parser("collect-history", help="Collect and store message history in PostgreSQL")
     collect.add_argument("--source", action="append", default=None,
                          help="Source (username or numeric id); repeatable. Default: TELEGRAM_PROBE_SOURCES")
@@ -189,6 +197,14 @@ async def _run_collect_history(args: argparse.Namespace, settings: Settings, cli
             result = await collect_history(client, db, source, limit=limit, settings=settings)
             results.append(result)
             print(format_collect_result(result), flush=True)
+            if result.status == "ok" and result.channel_id:
+                try:
+                    sig_stats = extract_history_signals(db, channel_id=int(result.channel_id))
+                    db.commit()
+                    print(format_extraction_stats("history", sig_stats), flush=True)
+                except Exception as exc:  # noqa: BLE001 - extraction must not hide collection result
+                    db.rollback()
+                    print(f"  (signal extraction failed: {tg.describe_error(exc)})", flush=True)
             if idx < len(sources) - 1 and settings.probe_delay_seconds > 0:
                 await asyncio.sleep(settings.probe_delay_seconds)
         try:
@@ -263,6 +279,42 @@ def _run_db_init(args: argparse.Namespace) -> int:
     print("  Collector tables: ready")
     print("  DATABASE_URL saved to project .env (value not shown)")
     return 0
+
+
+def _run_extract_signals(args: argparse.Namespace, settings: Settings) -> int:
+    try:
+        dsn = settings.require_database_url()
+    except ConfigError as exc:
+        print(f"Config error: {exc}")
+        return 2
+    db = Database(dsn)
+    try:
+        db.connect()
+        db.ensure_schema()
+        kinds = ("history", "live") if args.kind == "all" else (args.kind,)
+        for kind in kinds:
+            if kind == "history":
+                stats = extract_history_signals(db, channel_id=args.channel_id)
+            else:
+                stats = extract_live_signals(db, channel_id=args.channel_id)
+            db.commit()
+            print(format_extraction_stats(kind, stats))
+        print(format_db_totals(db.totals()))
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        print(f"Database error: {tg.describe_error(exc)}")
+        return 2
+    finally:
+        db.close()
+    return 0
+
+
+def format_extraction_stats(kind: str, stats: ExtractionStats) -> str:
+    return (
+        f"Signals extracted ({kind}): scanned={stats.scanned} | signals={stats.signals}"
+        f" | inserted={stats.inserted} | incomplete={stats.incomplete}"
+        f" | non_signal={stats.non_signal}"
+    )
 
 
 def _run_db_stats(settings: Settings) -> int:
@@ -353,6 +405,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     if args.command == "db-stats":
         return _run_db_stats(settings)
+    if args.command == "extract-signals":
+        return _run_extract_signals(args, settings)
     try:
         return asyncio.run(_run(args, settings))
     except KeyboardInterrupt:

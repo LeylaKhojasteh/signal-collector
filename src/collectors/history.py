@@ -1,10 +1,10 @@
 """Historical backfill collector: reads messages newest->older and stores them via Database.
 
-Resume support: progress is committed every batch together with ``sync_state``
-(``oldest_collected_id`` = lowest message id stored so far). The next run starts
-with ``offset_id=<oldest_collected_id>`` so it continues where the previous run
-stopped after a disconnect/interruption. Duplicate rows are skipped by the
-unique (channel_id, message_id) constraint.
+Resume support: progress is committed every batch together with
+``history_sync_state`` (``oldest_collected_id`` = lowest message id stored so
+far). The next run starts with ``offset_id=<oldest_collected_id>`` so it
+continues where the previous run stopped after a disconnect/interruption.
+Duplicate rows are skipped by the unique (channel_id, message_id) constraint.
 """
 from __future__ import annotations
 

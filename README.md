@@ -1,78 +1,67 @@
 # signal-collector
 
-Collects Telegram trading-channel messages (MTProto via Telethon), extracts only
-complete trading signals with a deterministic rule-based parser, and stores history
-and live observations separately in PostgreSQL.
+A Python collector for Telegram trading channels. It reads messages through
+Telethon (MTProto), extracts complete trading signals with rule-based parsing,
+and stores the raw messages and parsed signals in PostgreSQL.
 
-No web panel or public API exists yet; the project is currently a CLI collector
-plus a PostgreSQL dataset.
+Right now this is a command-line tool and a local database. There is no web
+panel or public API yet.
 
-## What works today (development checkpoint, 2026-12-27)
+## What it does
 
-- **Telegram collection:** read-only user session, local SOCKS5 proxy support,
-  history backfill with checkpoints, live listener with native `catch_up`,
-  automatic reconnect, and history reconciliation after reconnect.
-- **Signal extraction:** recognizes complete signals (entry, stop loss, targets,
-  symbol, direction) including numbered targets, multiple entries/stops and several
-  channel formats. Result updates, analyses, news, locked/placeholder posts and
-  incomplete messages are never stored as signals.
-- **Separated datasets:** `history_*` for messages published before a channel's
-  monitoring start, `live_*` for messages published at/after that start.
-- **Recovery during monitoring:** a message published during monitoring is restored
-  into `live_messages` (and `live_signals` if complete) even after a connection gap.
-- **Edits and deletions:** every observed edit/delete is kept in `live_events`;
-  deleted live messages and signals are tagged via `deleted_at`.
-- **Tests:** 69 offline tests (`pytest`).
+The collector works with a regular Telegram user session and a local SOCKS5
+proxy. `collect-history` saves older channel messages in `history_messages`,
+while `listen` handles new messages, edits and deletions. When the connection
+drops, it reconnects, runs Telethon's `catch_up`, and checks recent history to
+recover missed messages.
 
-## Code map
+The parser recognizes complete signals with symbol, direction, entry, stop loss
+and targets. It supports several channel formats, including numbered targets
+and multiple entries or stops. Result updates, analysis posts, ads, locked
+placeholders and incomplete messages are ignored.
 
-- `src/cli.py` - command-line entry points and plain-text summaries.
-- `src/config.py` - `.env` loading and validation.
-- `src/collectors/telegram.py` - Telethon client, login and connection helpers.
-- `src/collectors/history.py` - read-only history backfill with checkpoints.
-- `src/collectors/live.py` - live event handlers, reconnect and reconciliation.
-- `src/database/postgres.py` - all SQL queries and table definitions.
-- `src/database/bootstrap.py` - one-time local PostgreSQL setup.
-- `src/extraction/parser.py` - rule-based signal parser.
-- `src/extraction/models.py` - signal and parse result data structures.
-- `src/extraction/normalize.py` - number and symbol normalization helpers.
-- `src/extraction/pipeline.py` - stores parsed signals in the signal tables.
-- `tests/` - offline unit tests with fake Telegram/DB objects.
+There are 69 offline tests using fake Telegram and database objects.
 
-## Storage separation
+## Data layout
+
+History and live data are stored in separate tables. The boundary for each
+channel is `live_started_at`, which is set the first time that channel is
+monitored and never changes.
 
 | Table | Content |
 |---|---|
-| `history_messages` | Raw messages (and the observed snapshot) published before the channel's monitoring start |
+| `history_messages` | Raw messages published before the channel's monitoring start |
 | `history_signals` | Complete signals extracted from `history_messages` |
 | `live_messages` | Raw messages observed during monitoring |
 | `live_signals` | Complete signals extracted from `live_messages`; `deleted_at` marks deleted ones |
-| `live_events` | Edit and delete observations for live messages (full text snapshots with times) |
-| `history_differences` | Where a live observation differs from the stored history snapshot |
+| `live_events` | Observed edits and deletions for live messages, with full text and times |
+| `history_differences` | Places where a live observation differs from the stored history snapshot |
 | `recovery_state` | Per-channel live checkpoint (`last_message_id`) and pinned `live_started_at` |
 | `history_sync_state` | Per-channel history backfill checkpoint |
 
-- `live_started_at` is pinned once per channel the first time it is monitored and
-  never moves. Messages with `published_at < live_started_at` belong to history;
-  everything at/after it belongs to live.
-- History reconciliation only writes pre-start messages to `history_messages`.
-  Post-start messages found during reconciliation are written to `live_messages`
-  and parsed immediately into `live_signals`.
+A few rules keep the two sides separate:
+
+- Messages published before `live_started_at` belong to history. Everything at
+  or after it belongs to live.
+- Reconciliation after a reconnect only writes pre-start messages to
+  `history_messages`. Post-start messages found during the same check go to
+  `live_messages` and are parsed into `live_signals`.
 - Delete events and post-reconnect gap scans set `deleted_at` on both
-  `live_messages` and `live_signals`; the signal text itself is never erased.
-- `live_signals` keeps the first complete interpretation of a message. Later edits
-  are appended to `live_events` and are not applied to the existing signal row.
-- Edits to pre-monitoring (history) messages are not yet compared with the stored
-  history snapshot; that is planned for the hosted full-history phase.
+  `live_messages` and `live_signals`. The message text is kept.
+- `live_signals` keeps the first parsed version of a signal. Later edits are
+  stored in `live_events` and do not change the existing signal row.
+- Edits to pre-monitoring history messages are not compared with the stored
+  history snapshot yet. That is planned for the hosted full-history phase.
 
-The older `messages`, `message_versions`, `sync_state`, and `live_state` tables may
-still exist in an existing local database as legacy data. The current code does not
-create, read, or write them; new databases only get the tables listed above.
+Older versions of the project used `messages`, `message_versions`, `sync_state`
+and `live_state`. Those tables may still exist in an existing local database as
+legacy data, but the current code does not create, read or write them.
 
-## Quick start
+## Getting started
 
-Requires Python 3.12+, `uv`, and PostgreSQL. Copy `.env.example` to `.env` and fill
-in Telegram API credentials, phone, proxy and database URL (`.env` is git-ignored).
+You need Python 3.12+, `uv` and PostgreSQL. Copy `.env.example` to `.env` and
+fill in Telegram API credentials, phone, proxy and database URL. `.env` and
+`sessions/` are ignored by Git.
 
 ```powershell
 uv sync
@@ -82,48 +71,66 @@ uv sync
 .venv\Scripts\python.exe -m src.cli db-stats
 ```
 
-Maintenance and collection commands:
+Other common commands:
 
 ```powershell
-# Re-extract complete signals from stored messages (idempotent)
+# Re-extract complete signals from stored messages (safe to run again)
 .venv\Scripts\python.exe -m src.cli extract-signals --kind all
 
 # Collect history for one or more sources
 .venv\Scripts\python.exe -m src.cli collect-history --source CryptoBigStar_Signal --limit 1000
 
-# Live listener for a fixed duration (seconds); 0 = until Ctrl+C
+# Listen live for a fixed duration (seconds); 0 means until Ctrl+C
 .venv\Scripts\python.exe -m src.cli listen --duration 7200 --source CryptoBigStar_Signal --source bananaleaks
 
-# Tests
+# Run tests
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-## Current dataset scope (development)
+## Project layout
 
-- 20 channels are joined and pinned to live monitoring (6 channels from
-  2026-12-26 19:00 Tehran, 14 more from 20:08 Tehran); 26 of the 46 eligible
-  channels are still pending careful joining.
-- Full-lifetime history has **not** been collected yet. History currently covers a
-  14-day evaluation window plus some older partial rows for a few of the first six
-  channels, and it was collected while the laptop was running.
-- Live monitoring has only been tested in limited windows (a 3-minute test, a
-  2-hour overnight run and several restarts), not as an always-on service.
-- `live_signals` stores the first observed version of a signal; `deleted_at` tags
-  deleted ones (the first duplicate copy is normally deleted by the channel).
-- Parsed signals carry a `parser_version` and `warnings` column. Some channels
-  (notably CryptoBigStar_Signal) require direction to be inferred from stop/target
-  levels and are flagged with `side_inferred_from_levels`.
+- `src/cli.py`: command-line entry points and plain-text output
+- `src/config.py`: `.env` loading and validation
+- `src/collectors/telegram.py`: Telethon client, login and connection helpers
+- `src/collectors/history.py`: read-only history backfill with checkpoints
+- `src/collectors/live.py`: live event handlers, reconnect and reconciliation
+- `src/database/postgres.py`: table definitions and all SQL queries
+- `src/database/bootstrap.py`: one-time local PostgreSQL setup
+- `src/extraction/parser.py`: rule-based signal parser
+- `src/extraction/models.py`: signal and parse result data structures
+- `src/extraction/normalize.py`: number and symbol normalization helpers
+- `src/extraction/pipeline.py`: stores parsed signals in the signal tables
+- `tests/`: offline tests with fake Telegram and database objects
+
+## Data status (development, 2026-12-27)
+
+This is still a test snapshot, not a full production archive:
+
+- 20 channels are joined and pinned to live monitoring: 6 from 2026-12-26
+  19:00 Tehran and 14 from 20:08. Another 26 of 46 eligible channels have not
+  been joined yet.
+- History is not complete. It covers a 14-day evaluation window (11 to 26
+  December) plus some older partial rows for a few channels, and it was
+  collected while the laptop was running.
+- Live monitoring has only run in short test windows: a 3-minute check, a
+  2-hour overnight run and several restarts.
+- `live_signals` stores the first parsed version of each signal. The first
+  duplicate copy is normally deleted by the channel and marked with
+  `deleted_at`.
+- Some channels, especially CryptoBigStar_Signal, need direction inferred from
+  stop and target levels. Those rows carry `side_inferred_from_levels` in
+  `warnings`.
 
 ## Known limitations
 
-- Telegram sessions, local logs and `.env` are git-ignored; never commit them.
-- A live observation is not proof of original publication: the message may have
-  been edited before first delivery. History cannot reconstruct earlier text or
-  recover deleted message content.
-- Deletions during a full disconnect are detected only for message ids inside the
-  reconnection scan range; older history deletions are not detectable without a
-  full rescan.
-- The listener is a single-user local process; production hosting, monitoring,
-  backups and a web panel are planned for later phases.
+- A live event only shows what was received. The channel may have edited a
+  message before first delivery, and history cannot restore earlier text or
+  deleted content.
+- Deletions during a full disconnect are found only inside the reconnection
+  scan range. Older history deletions need a full rescan.
+- The listener is meant to run as a single local process. Production hosting,
+  monitoring and backups are planned for later.
+- Keep `.env`, `sessions/` and logs out of Git.
 
-See `docs/decisions/001-telegram-ingestion.md` for the Telegram ingestion decision.
+See `docs/decisions/001-telegram-ingestion.md` for the Telegram ingestion
+decision.

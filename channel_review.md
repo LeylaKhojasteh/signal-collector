@@ -7,10 +7,10 @@ per channel).
 
 ## Summary (2026-12-28)
 
-- Joined and muted: 34 channels (18 from 27 December morning and 16 active
+- Joined and muted: 33 channels (17 from 27 December morning and 16 active
   from the evening join run).
-- Reviewed before the 26 new joins: 18 active channels (15 confirmed clean,
-  3 flagged: needs parser or has an open caveat).
+- Reviewed before the 26 new joins: 18 active channels; 17 remain joined and
+  confirmed (some with small notes), after `viachart_app` was removed.
 - Removed/rejected: `crypto_proof_1` (mostly forwarded), `Cryptogrowth07`
   (badly formatted; may get a custom parser later), `suncrypto_trading_alerts`
   (dual INR/USD prices), `dongangfreesignals` (copies MYC signals),
@@ -19,14 +19,22 @@ per channel).
   about 1.5 signals/week, sell-only), `climaxpy` (source price-scale typos
   were not caught by parser warnings), `CryptoSignalsCCK`, `whale_tank_crypto`,
   `freesignalscryptotrade`, `s101t` (all four rejected after review). All last
-  ten were removed at owner request on 2026-12-28.
+  ten were removed at owner request on 2026-12-28. `viachart_app` was removed
+  later on 2026-12-28 after the open caveat check (low volume and
+  conditional-close format issues).
 - Newly joined 26 reviewed on 2026-12-28: after follow-up review and owner
   decisions, 10 were removed at owner request, leaving 16 confirmed (some with
   small parser or overlap notes). The 2 that needed parser work (`btc_tat`,
-  `topsignal0_100`) were fixed later on 2026-12-28. No rejection
-  recommendations remain pending; 34 channels remain joined and muted.
-- History was collected for all 34 active channels. The latest live monitoring
-  run on 2026-12-28 covered all 34 sources with parser version 7.
+  `topsignal0_100`) were fixed later on 2026-12-28.
+- The two open caveats were checked on 2026-12-28: `QualitySignalsChannel` is
+  confirmed (official CQS feed, with heavy exchange-copy duplication), and
+  `viachart_app` was removed at the owner's request because of very low volume
+  and a conditional-close format that the parser does not handle reliably. It
+  was removed from Telegram, its stored rows were deleted, and 33 channels
+  remain joined and muted.
+- History was collected for all 34 channels that were active at the time. The
+  latest live monitoring run on 2026-12-28 covered all 34 sources joined then
+  with parser version 7.
 
 ## Reviewed channels
 
@@ -43,11 +51,11 @@ per channel).
 | 9 | `@mttclub` | confirmed | clean in sample |
 | 10 | `@binance_360` | confirmed | forwarded VIP posts are skipped automatically |
 | 11 | `@AlphaTradeZonex` | confirmed | many off-topic posts, signal posts clean |
-| 12 | `@QualitySignalsChannel` | open caveat | possible overlap/copying with CQS, needs a short check |
+| 12 | `@QualitySignalsChannel` | confirmed (dedupe note) | official Crypto Quality Signals (CQS) free feed; 1,000 posts over 88 days are only 95 distinct setups (about ten exchange copies each); see check below |
 | 13 | `@crypto_musk1` | confirmed | forwarded VIP posts are skipped automatically |
 | 14 | `MegaLodon Futures` (`1669847400`) | confirmed | 27 of 28 clean `Entry/SL/Tp` parsed; `#POWER` symbol needs a small parser fix; no public username |
 | 15 | `@giottusalerts` | confirmed | clean in sample |
-| 16 | `@viachart_app` | open caveat | stop loss can depend on a candle close; preserve the condition when extracting; only 3 signals in sample |
+| 16 | `@viachart_app` | removed | only 8 signals in 81 days; close-based stops are kept in `stop_note`, but note lines leak into targets and two signals are missed; removed at owner request on 2026-12-28 and stored rows deleted; see check below |
 | 17 | `@HIRN_CRYPTO` | confirmed | clean in sample |
 | 18 | `@black_whales_vip` | confirmed | clean in sample |
 | - | `@crypto_proof_1` | removed | mostly forwarded; left channel and deleted from sources and docs |
@@ -171,3 +179,57 @@ Stored data was re-extracted with parser version 7: history now has 28,659 messa
 Other code fix: reconciliation after reconnect now stores a live signal when an existing live message is edited into a complete signal, matching the live event path (new regression test added).
 
 Automated tests after the debug pass: 88 passed (`pytest -q`).
+
+## Open caveat check (2026-12-28)
+
+### `@QualitySignalsChannel` (confirmed)
+
+- The channel is the official Crypto Quality Signals (CQS) free feed: its
+  posts say `New FREE signal`, link to `cryptoqualitysignals.com`, and carry
+  CQS signal IDs per exchange.
+- All 1,000 stored history posts parsed as complete signals with confidence
+  1.0 and no warnings. They cover 88 days (30 September to 27 December) and
+  only 95 distinct setups, or about 1.1 setups per day (7.5 per week). Each
+  setup is posted once per exchange, with 1 to 15 copies over a few minutes
+  (average about 10.5 posts per setup; most setups have 10 to 15 copies).
+- Comparison with `@cqsfreecornix` (`CQS Free Cornix`): a read-only sample of
+  985 messages from 29 October to 28 December had 276 signal IDs, of which 271
+  also appear in `QualitySignalsChannel`. Shared posts have the same text and
+  numbers, apart from the chart link becoming the word `Chart`, and are
+  published within -42 to +48 seconds of each other (Quality first in 164 of
+  271). Both are official CQS feeds receiving the same feed, not one copying an
+  unrelated channel. Do not add `@cqsfreecornix` as a second source.
+- No exact signal-level match (symbol, side, entries, stop and targets within
+  24 hours) was found with any other active channel in the database.
+- Verdict: keep and confirm. Remove duplicate exchange copies before counting
+  or analysing this channel.
+
+### `@viachart_app` (removed on 2026-12-28)
+
+- Full available history is 48 messages (28 January to 27 December; 35 since
+  7 October). Eight posts are real signals: BIO (8 October), TIA (13 October),
+  INJ (21 October), GENIUS (17 December), ETH (17 December), PEPE (20 December),
+  KAT (22 December) and ROBO (23 December). That is about 0.7 signals per week
+  over 81 days. The APT post on 10 October is an analysis template (score,
+  entry, SL and TPs, no direction) and is not counted as a clean signal.
+- Six signals parse: BIO, TIA, INJ, GENIUS, KAT and ROBO. The original caveat
+  about close-based stops is partly handled: the numeric level stays in
+  `stop_loss` and the condition is kept in `stop_note` as `4H close below $`
+  or `daily close below $`.
+- Four of the eight signals have problems in the current parser:
+  - `ROBO` (23 December) gets a false third target `0.00262`, which is the
+    breakout-confirmation note `💡 Breakout confirmed by a 4H close above
+    ~$0.00262`, not a target.
+  - `KAT` (22 December) gets a false second target `0.0027`, the same kind of
+    breakout-confirmation note.
+  - `ETH` (17 December) gets a false second target `1400` from the note
+    `💡 Relief rally stays valid above $1,400`. Because that target is below
+    the entry zone, side inference fails and the signal is `INCOMPLETE`.
+  - `PEPE` (20 December) is `INCOMPLETE` because its entry is conditional
+    (`Entry: weekly close above $0.0000047`) and is not parsed as an entry.
+- Verdict: removed at the owner's request on 2026-12-28. It failed the volume
+  standard used for earlier removals and four of its eight signals were
+  misparsed or missed. Left the channel and verified not a participant; deleted
+  its stored rows (48 history messages, 6 history signals, 1 live message, 1
+  history sync state row, 1 recovery state row and 1 source row) and its
+  join-state entries. The parser was not changed.

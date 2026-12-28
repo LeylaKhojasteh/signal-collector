@@ -1,5 +1,7 @@
 # signal-collector
 
+**English** | [فارسی](README.fa.md)
+
 Python tool for collecting Telegram trading channels and extracting trading
 signals with rule-based parsing. Raw messages and parsed signals are stored in
 local PostgreSQL.
@@ -149,11 +151,13 @@ Do not run two listeners on the same Telegram session at the same time.
 
 - **Stage:** collecting and parsing signals works. History and a live run
   are done. Analysis tools, an API or a web panel are not built yet.
-- **Channels:** 34 are joined and muted. 32 are confirmed and 2 are still
-  open (`QualitySignalsChannel` for a possible copy overlap, `viachart_app`
-  because its stop loss depends on a candle close). Some confirmed channels
-  have small known notes, such as duplicate spot/futures posts in
-  `zarrincrypto` or overlapping signals between `whalescircle` and
+- **Channels:** 33 are joined and muted; all 33 are confirmed. `viachart_app`
+  was removed on 2026-12-28 because it posted very few signals and its
+  close-based format caused parser errors. `QualitySignalsChannel` is an
+  official Crypto Quality Signals feed, but it posts about ten exchange copies
+  of each setup, so those duplicates should be removed before analysis. Some
+  confirmed channels have small known notes, such as duplicate spot/futures
+  posts in `zarrincrypto` or overlapping signals between `whalescircle` and
   `myc_crypto_signals`.
 - **How a channel gets confirmed:** most of its real signal posts parse
   correctly into symbol, direction, entry, stop loss and targets; it posts
@@ -162,12 +166,13 @@ Do not run two listeners on the same Telegram session at the same time.
   promotional content, copied signals, or prices written with mixed scales or
   units. Details are in [channels.md](channels.md) and
   [channel_review.md](channel_review.md).
-- **Data:** 28,659 history messages and 7,778 history signals, including
+- **Data:** 28,611 history messages and 7,772 history signals, including
   older rows from legacy sources. Parser version 7. The last live run on
-  2026-12-28 covered all 34 channels.
+  2026-12-28 covered all 34 channels joined at the time.
 - **Duplicates:** `live_signals` keeps the first parsed version of a signal.
   If the channel later deletes a copy, the row is marked with `deleted_at`.
-  Removing duplicate signals across channels is not done yet.
+  Removing duplicate signals across channels, between spot and futures, or
+  between exchange copies in `QualitySignalsChannel` is not done yet.
 
 ## Known limitations
 
@@ -176,8 +181,8 @@ Do not run two listeners on the same Telegram session at the same time.
   text.
 - Deletions during a disconnect are found only inside the reconnection scan
   range. Older history deletions need a full rescan.
-- Duplicate signals across channels or between spot and futures are not
-  removed yet.
+- Duplicate signals across channels, between spot and futures, or between
+  exchange copies in `QualitySignalsChannel` are not removed yet.
 - Two edge cases are left alone because no active channel uses them: decimal
   prices written with a comma (`0,123`) and a trailing dot on a number in
   multi-line posts.

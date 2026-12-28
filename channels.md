@@ -1,15 +1,16 @@
 # Current channels
 
-The 34 channels currently joined and muted (as of 2026-12-28). The first 18
-have been reviewed and are in the live setup; of the 26 joined on the evening
-of 27 December and reviewed on 28 December, 16 remain joined and ten
-(`suncrypto_trading_alerts`, `dongangfreesignals`, `cfday123`, `algotahlil`,
-`learn2tradectypto`, `climaxpy`, `CryptoSignalsCCK`, `whale_tank_crypto`,
-`freesignalscryptotrade`, `s101t`) were removed at the owner's request. See
-[channel_review.md](channel_review.md) for status, parser notes and pending
-owner decisions.
+The 33 channels currently joined and muted (as of 2026-12-28). Of the first 18
+reviewed, 17 remain joined (`@viachart_app` was removed at the owner's request
+on 2026-12-28; earlier removals from this group were `crypto_proof_1` and
+`Cryptogrowth07`). Of the 26 joined on the evening of 27 December and reviewed
+on 28 December, 16 remain joined and ten (`suncrypto_trading_alerts`,
+`dongangfreesignals`, `cfday123`, `algotahlil`, `learn2tradectypto`, `climaxpy`,
+`CryptoSignalsCCK`, `whale_tank_crypto`, `freesignalscryptotrade`, `s101t`)
+were removed at the owner's request. See [channel_review.md](channel_review.md)
+for status and review notes.
 
-## Reviewed (18)
+## Reviewed (17)
 
 1. `@AlphaTradeZonex`
 2. `@bananaleaks`
@@ -26,9 +27,8 @@ owner decisions.
 13. `@mttclub`
 14. `@QualitySignalsChannel`
 15. `@SpoilerSIGNALS`
-16. `@viachart_app`
-17. `@wazirxp`
-18. `MegaLodon Futures` (`1669847400`, no public username)
+16. `@wazirxp`
+17. `MegaLodon Futures` (`1669847400`, no public username)
 
 ## Reviewed on 2026-12-28 (16)
 

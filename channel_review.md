@@ -1,8 +1,9 @@
 # Channel review status
 
-Persistent record of channel-by-channel review. Updated after each review.
-Parser check uses `parse_signal()` from `src/extraction/parser.py` on a recent
-Telegram sample (up to 300 messages from the last 14 days, read-only).
+Notes from the channel-by-channel review (2026-12-27 and 2026-12-28).
+The parser checks below use `parse_signal()` from `src/extraction/parser.py`
+on read-only Telegram samples (the first pass used up to 300 recent messages
+per channel).
 
 ## Summary (2026-12-28)
 
@@ -24,8 +25,8 @@ Telegram sample (up to 300 messages from the last 14 days, read-only).
   small parser or overlap notes). The 2 that needed parser work (`btc_tat`,
   `topsignal0_100`) were fixed later on 2026-12-28. No rejection
   recommendations remain pending; 34 channels remain joined and muted.
-- History was collected for all 34 active channels and the live listener now
-  runs for all 34 sources.
+- History was collected for all 34 active channels. The latest live monitoring
+  run on 2026-12-28 covered all 34 sources with parser version 7.
 
 ## Reviewed channels
 
@@ -112,7 +113,7 @@ a participant, and no DB rows existed.
 | `@learn2tradectypto` | 93 messages, 0 forwarded, 13 signals (1 to 3 per week, average about 1.5/week), all SHORT/SELL (ADA, DOGE, LINK, SOL, LTC, AVAX), all exact with 1 entry, 2 TPs and SL. Rest is news and 14-day trial promo. | Removed at owner request on 2026-12-28 (low volume, sell-only). Left channel and verified not a participant; no DB rows existed. |
 | `@mrktradingchannel` | 183 messages, 6 forwarded, 177 original, 25 parsed signals (about 3/week). Standard template is exact. Problems: BTC update 1512 parsed the old long entry 75,982.9 instead of the new setup entry 78,577.4; ETH dual-scenario post 1543 parsed side LONG with SHORT numbers (1856 / 1976 / 1493, confidence 0.45); 1604 has no numeric target in the source; narrative ETH short 1647 was missed; SILVER (XAG)/USDT and EUR/CAD are real signals in other markets and were missed by the parser (all markets count: crypto, forex, metals, commodities). | Keep with parser coverage for all markets and a guard for update/narrative posts; do not parse update posts blindly. |
 | `@whalescircle` | 619 messages, 280 forwarded (45%), 339 original, 72 signals (about 8/week). 66 confidence 1 clean; 4 source SL typos flagged by warnings (MON 0.064 vs entry 0.00715; POWER 0.0111 vs 0.0995; ROBO 0.034 vs 0.00375; SKR 0.00104 vs 0.0096); DUSK entry typo 0.0102 vs 0.098; 1 market-entry BTC. 60-day comparison with MYC: 8 identical setups (ENSO, INIT, BR, G, MORPHO, BLUAI, OPG, LISTA); whalescircle posted first in all 8, 4 to 72 minutes earlier. | Kept. Warnings already flag the source typos; duplicate cleanup is left untouched for now at owner request. MYC duplicates these 8 setups. |
-| `@radcryptosignal` | 1,375 messages, 11 forwarded, 1,364 original, 31 parsed signal posts (about 3 to 8 per week). 26 exact with entry, multiple targets, SL and 4H condition in stop_note; 4 market entries (no price in post); 1 false positive: 13 Nov ETH trade update 41212 parsed as entry 1970, SL 4, target 30% (from profit text and 4H candle-close sentence), confidence 0.9; real WOO spot signal 41063 missed; SUI update 42078 with new average entry missed. Standard 4H signal template parses well, but update/analysis posts are unsafe without a guard. | Final: worth keeping only with a small guard that skips update/average-entry/analysis posts (phrases such as update, new entry after average, analysis); without that guard it is not safe. Kept, no parser change yet. |
+| `@radcryptosignal` | 1,375 messages, 11 forwarded, 1,364 original, 31 parsed signal posts (about 3 to 8 per week). 26 exact with entry, multiple targets, SL and 4H condition in stop_note; 4 market entries (no price in post); 1 false positive: 13 Nov ETH trade update 41212 parsed as entry 1970, SL 4, target 30% (from profit text and 4H candle-close sentence), confidence 0.9; real WOO spot signal 41063 missed; SUI update 42078 with new average entry missed. Standard 4H signal template parses well, but update/analysis posts are unsafe without a guard. | Worth keeping only with a guard that skips update/average-entry/analysis posts (phrases such as update, new entry after average, analysis). Kept; update-post handling still needs care (see parser update below). |
 | `@climaxpy` | 464 messages, 3 forwarded, 91 signals (about 10/week): 84 exact, 4 market entry, 3 side inferred from levels (spot posts without LONG/SHORT word). Source price-scale typos: ENA 1144 to 1205 vs later average entry 0.12050; STRK 4070 to 4490 vs average entries 0.04280 and 0.04490; WLFI 4490 to 4720 (likely 0.0449 to 0.0472). Parser stores the raw numbers posted. | Removed at owner request on 2026-12-28 because scale typos passed without parser warnings. Left channel and verified not a participant; no DB rows existed. |
 
 ## Parser update (2026-12-28)

@@ -1,7 +1,8 @@
 """Deterministic, rule-based extraction of trading signals from message text.
 
-The parser works on a normalized copy of the message. Numeric values always come
-from the message itself; no value is inferred or synthesized.
+The parser works on a normalized copy of the message. Numbers come from the
+message text itself; when a post does not state the direction, it can be
+inferred from the stop and target levels.
 """
 from __future__ import annotations
 

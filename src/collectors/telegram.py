@@ -48,7 +48,7 @@ def is_forwarded_message(msg: Any) -> bool:
 
 
 def build_client(settings: Settings, *, catch_up: bool = False) -> TelegramClient:
-    """Create the project's own Telethon client (never reuses Hermes sessions).
+    """Create the project's own Telethon client and session.
 
     ``catch_up=True`` enables Telethon's native update-state handling (message box +
     ``updates.getDifference`` via ``client.catch_up()``); used by the live listener.

@@ -105,8 +105,19 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_live_signals_channel_published ON live_signals (channel_id, published_at)",
     "ALTER TABLE live_signals ADD COLUMN IF NOT EXISTS extra_stops JSONB NOT NULL DEFAULT '[]'::jsonb",
     "ALTER TABLE recovery_state ADD COLUMN IF NOT EXISTS live_started_at TIMESTAMPTZ",
+    "ALTER TABLE history_signals ADD COLUMN IF NOT EXISTS duplicate_of BIGINT",
+    "ALTER TABLE history_signals ADD COLUMN IF NOT EXISTS duplicate_reason TEXT",
+    "ALTER TABLE live_signals ADD COLUMN IF NOT EXISTS duplicate_of BIGINT",
+    "ALTER TABLE live_signals ADD COLUMN IF NOT EXISTS duplicate_reason TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_history_signals_duplicate_of ON history_signals (duplicate_of)",
+    "CREATE INDEX IF NOT EXISTS idx_live_signals_duplicate_of ON live_signals (duplicate_of)",
+    "ALTER TABLE recovery_state ADD COLUMN IF NOT EXISTS live_started_at TIMESTAMPTZ",
     "ALTER TABLE live_messages ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
     "ALTER TABLE live_signals ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+    """CREATE OR REPLACE VIEW unique_history_signals AS
+        SELECT * FROM history_signals WHERE duplicate_of IS NULL""",
+    """CREATE OR REPLACE VIEW unique_live_signals AS
+        SELECT * FROM live_signals WHERE duplicate_of IS NULL""",
 )
 
 
@@ -352,13 +363,61 @@ class Database:
                 for r in cur.fetchall()
             ]
 
+    def list_signals_for_dedupe(self, kind: str) -> list[dict[str, Any]]:
+        if kind == "history":
+            table = "history_signals"
+            deleted_filter = ""
+        elif kind == "live":
+            table = "live_signals"
+            deleted_filter = " AND s.deleted_at IS NULL"
+        else:
+            raise ValueError(f"Unknown signal kind: {kind}")
+        sql = f"""SELECT s.id, s.channel_id,
+                         COALESCE(src.username, CAST(s.channel_id AS TEXT)) AS source_name,
+                         s.message_id, s.published_at, s.symbol, s.side, s.entry_type,
+                         s.entries, s.stop_loss, s.targets
+                  FROM {table} s
+                  LEFT JOIN sources src ON src.channel_id = s.channel_id
+                  WHERE TRUE{deleted_filter}
+                  ORDER BY s.published_at NULLS LAST, s.message_id, s.id"""
+        with self.conn.cursor() as cur:
+            cur.execute(sql)
+            columns = [desc.name for desc in cur.description]
+            return [dict(zip(columns, row)) for row in cur.fetchall()]
+
+    def apply_signal_duplicates(self, kind: str, duplicates: dict[int, tuple[int, str]]) -> int:
+        if kind == "history":
+            table = "history_signals"
+        elif kind == "live":
+            table = "live_signals"
+        else:
+            raise ValueError(f"Unknown signal kind: {kind}")
+        with self.conn.cursor() as cur:
+            cur.execute(f"UPDATE {table} SET duplicate_of = NULL, duplicate_reason = NULL")
+            if duplicates:
+                cur.executemany(
+                    f"UPDATE {table} SET duplicate_of = %s, duplicate_reason = %s WHERE id = %s",
+                    [(canonical_id, reason, duplicate_id)
+                     for duplicate_id, (canonical_id, reason) in duplicates.items()],
+                )
+        return len(duplicates)
+
     def signal_totals(self) -> dict[str, int]:
         with self.conn.cursor() as cur:
             cur.execute("SELECT count(*) FROM history_signals")
             history = int(cur.fetchone()[0])
             cur.execute("SELECT count(*) FROM live_signals")
             live = int(cur.fetchone()[0])
-        return {"history_signals": history, "live_signals": live}
+            cur.execute("SELECT count(*) FROM history_signals WHERE duplicate_of IS NULL")
+            unique_history = int(cur.fetchone()[0])
+            cur.execute("SELECT count(*) FROM live_signals WHERE duplicate_of IS NULL")
+            unique_live = int(cur.fetchone()[0])
+        return {
+            "history_signals": history,
+            "live_signals": live,
+            "unique_history_signals": unique_history,
+            "unique_live_signals": unique_live,
+        }
 
     # --- sources --------------------------------------------------------
     def upsert_source(self, channel_id: int, username: str | None = None, title: str | None = None) -> None:
@@ -543,6 +602,10 @@ class Database:
             history_signals = int(cur.fetchone()[0])
             cur.execute("SELECT count(*) FROM live_signals")
             live_signals = int(cur.fetchone()[0])
+            cur.execute("SELECT count(*) FROM history_signals WHERE duplicate_of IS NULL")
+            unique_history_signals = int(cur.fetchone()[0])
+            cur.execute("SELECT count(*) FROM live_signals WHERE duplicate_of IS NULL")
+            unique_live_signals = int(cur.fetchone()[0])
             cur.execute("SELECT pg_database_size(current_database())")
             db_size = int(cur.fetchone()[0])
             cur.execute(
@@ -562,6 +625,8 @@ class Database:
             "sources": sources,
             "history_signals": history_signals,
             "live_signals": live_signals,
+            "unique_history_signals": unique_history_signals,
+            "unique_live_signals": unique_live_signals,
             "db_size_bytes": db_size,
             "table_sizes_bytes": tables,
         }

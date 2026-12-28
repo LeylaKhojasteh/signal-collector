@@ -20,6 +20,7 @@ from telethon.tl.types import InputPeerSelf
 from src.collectors.telegram import describe_error, is_forwarded_message
 from src.config import Settings
 from src.database.postgres import MessageRow
+from src.extraction.dedupe import refresh_signal_duplicates
 from src.extraction.pipeline import store_live_signal
 
 MAX_LATENCY_SAMPLES = 5000
@@ -298,6 +299,7 @@ def process_deleted_messages(
     if not ids:
         return 0
     marked = db.mark_live_deleted(channel_id, ids, deleted_at=now)
+    refresh_signal_duplicates(db, kind="live")
     for mid in ids:
         db.add_live_event(channel_id, mid, kind="delete", text=None,
                           published_at=None, edited_at=None, recorded_at=now)

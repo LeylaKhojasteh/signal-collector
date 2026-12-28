@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
+from .dedupe import refresh_signal_duplicates
 from .parser import parse_signal
 
 PARSER_VERSION = "7"
@@ -86,6 +87,9 @@ def _extract(db: Any, messages: list[dict[str, Any]], insert_method_name: str) -
             non_signal += 1
     insert = getattr(db, insert_method_name)
     inserted = int(insert(rows)) if rows else 0
+    if inserted:
+        kind = "live" if insert_method_name == "insert_live_signals" else "history"
+        refresh_signal_duplicates(db, kind=kind)
     return ExtractionStats(
         scanned=len(messages),
         signals=len(rows),
@@ -118,4 +122,7 @@ def store_live_signal(
     row = build_signal_row(channel_id, message_id, text, published_at)
     if row is None:
         return False
-    return bool(db.insert_live_signal(row))
+    inserted = bool(db.insert_live_signal(row))
+    if inserted:
+        refresh_signal_duplicates(db, kind="live")
+    return inserted

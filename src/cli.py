@@ -17,6 +17,7 @@ from src.collectors.history import CollectResult, collect_history
 from src.config import ConfigError, Settings
 from src.database import bootstrap as db_bootstrap
 from src.database.postgres import Database
+from src.extraction.dedupe import DedupeStats, dedupe_signals
 from src.extraction.pipeline import ExtractionStats, extract_history_signals, extract_live_signals
 
 
@@ -76,7 +77,10 @@ def format_db_totals(totals: dict[str, Any]) -> str:
     lines = [
         f"Separated data: live={totals.get('live_messages', 0)} | history={totals.get('history_messages', 0)}"
         f" | live events={totals.get('live_events', 0)} | differences={totals.get('history_differences', 0)}",
-        f"Signals: history={totals.get('history_signals', 0)} | live={totals.get('live_signals', 0)}",
+        f"Signals: history={totals.get('history_signals', 0)}"
+        f" (unique={totals.get('unique_history_signals', totals.get('history_signals', 0))})"
+        f" | live={totals.get('live_signals', 0)}"
+        f" (unique={totals.get('unique_live_signals', totals.get('live_signals', 0))})",
         f"Database: {totals['sources']} sources | total size: {_fmt_bytes(totals['db_size_bytes'])}",
     ]
     table_sizes = totals.get("table_sizes_bytes") or {}
@@ -155,6 +159,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     extract.add_argument("--kind", choices=("history", "live", "all"), default="all")
     extract.add_argument("--channel-id", type=int, default=None)
+    dedupe = sub.add_parser(
+        "dedupe-signals",
+        help="Mark copied/duplicate signals and refresh the unique signal views",
+    )
+    dedupe.add_argument("--kind", choices=("history", "live", "all"), default="all")
+    dedupe.add_argument("--dry-run", action="store_true",
+                        help="Report duplicates without updating the database")
     collect = sub.add_parser("collect-history", help="Collect and store message history in PostgreSQL")
     collect.add_argument("--source", action="append", default=None,
                          help="Source (username or numeric id); repeatable. Default: TELEGRAM_PROBE_SOURCES")
@@ -318,6 +329,40 @@ def format_extraction_stats(kind: str, stats: ExtractionStats) -> str:
     )
 
 
+def format_dedupe_stats(kind: str, stats: DedupeStats) -> str:
+    return (
+        f"Duplicate signals ({kind}): scanned={stats.scanned} | groups={stats.groups}"
+        f" | duplicates={stats.duplicates}"
+    )
+
+
+def _run_dedupe_signals(args: argparse.Namespace, settings: Settings) -> int:
+    try:
+        dsn = settings.require_database_url()
+    except ConfigError as exc:
+        print(f"Config error: {exc}")
+        return 2
+    db = Database(dsn)
+    try:
+        db.connect()
+        db.ensure_schema()
+        kinds = ("history", "live") if args.kind == "all" else (args.kind,)
+        for kind in kinds:
+            stats = dedupe_signals(db, kind=kind, apply=not args.dry_run)
+            print(format_dedupe_stats(kind, stats))
+            if not args.dry_run:
+                db.commit()
+        if not args.dry_run:
+            print(format_db_totals(db.totals()))
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        print(f"Database error: {tg.describe_error(exc)}")
+        return 2
+    finally:
+        db.close()
+    return 0
+
+
 def _run_db_stats(settings: Settings) -> int:
     try:
         dsn = settings.require_database_url()
@@ -408,6 +453,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_db_stats(settings)
     if args.command == "extract-signals":
         return _run_extract_signals(args, settings)
+    if args.command == "dedupe-signals":
+        return _run_dedupe_signals(args, settings)
     try:
         return asyncio.run(_run(args, settings))
     except KeyboardInterrupt:

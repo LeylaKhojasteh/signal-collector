@@ -5,6 +5,7 @@ from the message itself; no value is inferred or synthesized.
 """
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 
@@ -21,13 +22,18 @@ _SYMBOL_BLACKLIST = {
     "DAY", "DAILY", "SCALP", "SCALPING", "SWING", "LONGTERM", "SHORTTERM",
     "POWER", "STRONG", "SETUP",
 }
+_HARD_SYMBOL_BLACKLIST = {
+    "LONG", "SHORT", "BUY", "SELL", "SIGNAL", "SIGNALS", "VIP", "FUTURE", "FUTURES",
+    "SPOT", "TP", "SL", "ENTRY", "ENTRIES", "TARGET", "TARGETS", "STOP", "LOSS",
+    "LEVERAGE", "TRADE", "TRADING", "SETUP",
+}
 
-_NUMBER_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)(?![\w.])")
+_NUMBER_RE = re.compile(r"(?<![\w.\\])(\d+(?:\.\d+)?|\.\d+)(?![\w.])")
 
 _ENTRY_LABEL_RE = re.compile(
     r"(?i)(?:"
     r"(?:entry|entries)\s*(?:price|zone|point|targets?|range|now|area)?"
-    r"|enter\s*(?:at|now)?"
+    r"|enter\s*(?:at|now|b\s*/\s*w)?"
     r"|buy\s+at"
     r"|نقطه\s*ورود|نقاط\s*ورود|محدوده\s*ورود|قیمت\s*ورود|\bورود\b"
     r"|точка\s*входа|цена\s*входа|\bвход\b"
@@ -70,10 +76,11 @@ _TARGET_END_RE = re.compile(
     r")"
 )
 _TARGET_MARKERS_RE = re.compile(
-    r"(?i)(?:take[\s\-]*profit(?:s)?|profit\s*targets?|targets?|tp\s*\d+|"
-    r"تارگت|هدف|тейк\w*|цел\w*)\s*(?:#?\d+)?\s*[:：=\-]?"
+    r"(?i)(?:take[\s\-]*profit(?:s)?|profit\s*targets?|targets?|tp(?:\s*\d+)?|"
+    r"تارگت|هدف|тейк\w*|цел\w*)\s*"
+    r"(?:(?:#?\d+)\s*(?=[:：\)\-–(]))?\s*[:：=\-]?"
 )
-_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[%٪]")
 
 _SIDE_PRIORITY_RE = re.compile(
     r"(?i)(?:signal\s*type|direction|side|position|جهت(?:\s*معامله)?|نوع\s*معامله|"
@@ -83,21 +90,46 @@ _SIDE_PAIR_RE = re.compile(
     r"(?i)(?:buy|sell)\s*\(\s*(long|short)\s*\)|(long|short)\s*\(\s*(buy|sell)\s*\)"
 )
 _SIDE_TOKEN_RE = re.compile(
-    r"(?i)(?<![A-Za-zА-Яа-я])(?:long|short|buy|sell|لانگ|شورت|خرید|فروش|лонг|шорт|покупка|продажа)(?![A-Za-zА-Яа-я])"
+    r"(?i)(?<![A-Za-zА-Яа-яЁё\u0600-\u06FF])"
+    r"(?:long|short|buy|sell|لانگ|شورت|خرید|فروش|лонг|шорт|покупка|продажа)"
+    r"(?![A-Za-zА-Яа-яЁё\u0600-\u06FF])"
 )
 
 _EXPLICIT_SYMBOL_RE = re.compile(
-    r"(?i)(?:coin|asset|token|pair|symbol|نماد|ارز|توکن|جفت|монета)\s*[:：]?\s*\$?#?([A-Za-z0-9]{2,15})"
+    r"(?i)(?:coin|asset|token|pair|symbol|نماد|ارز|توکن|جفت|монета)\b\s*[:：]?\s*\$?#?([A-Za-z0-9]{2,15})"
     r"(?:\s*[/\-]\s*(?:USDT|USD|USDC|BTC|ETH))?"
 )
 _PAIR_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9]{1,15})\s*[/\-]\s*(?:USDT|USD|USDC|BTC|ETH)\b"
+    r"(?i)(?<![A-Za-z0-9/.])([A-Za-z0-9]{1,15})\s*[/\-]\s*(?:USDT|USD|USDC|BTC|ETH)\b"
 )
+_ALIAS_PAIR_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])([A-Za-z]{3,12})\s*\(\s*([A-Za-z0-9]{2,15})\s*\)\s*/\s*"
+    r"(?:USDT|USDC|USD|EUR|GBP|JPY|CAD|AUD|CHF|XAU|XAG|BTC|ETH)\b"
+)
+_FIAT_CODES = {
+    "USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF", "NZD", "CNY", "TRY", "INR",
+    "SEK", "NOK",
+}
+_FIAT_PAIR_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Z]{3})\s*/\s*([A-Z]{3})\s*(?:USDT|USD)?\s*(?:[-–—:]\s*)?"
+    r"(?=(?:SHORT|LONG|BUY|SELL)\b)"
+)
+_SCALP_TRADE_RE = re.compile(r"(?im)^[^\w\n]*SCALP\s+TRADE\s*[-–—]\s*([A-Za-z0-9]{2,15})\b")
 _TAG_RE = re.compile(r"(?<![A-Za-z0-9])[#$]([A-Za-z0-9]{2,15})(?:USDT)?\b")
 _BEFORE_SIDE_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,14})\s*(?:[-–—:]|\s)\s*"
+    r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9]{2,15})\s*(?:[-–—:]|\s)\s*"
     r"(?:long|short|buy|sell)\b"
 )
+_TITLE_SYMBOL_SIDE_RE = re.compile(
+    r"(?im)^[^\w\n]*([A-Za-z][A-Za-z0-9]{1,14})[ \t]+(?:long|short|buy|sell)[ \t]*$"
+)
+_TP_DOT_LINE_RE = re.compile(r"(?im)^[ \t]*tp\.?[ \t]*$")
+_TP_DOT_STOP_RE = re.compile(r"(?im)^[ \t]*stop[ \t]*$")
+_BULLET_NUMBER_LINE_RE = re.compile(r"^(?:[^\w\s]+\s*)?(\d+(?:\.\d+)?)$")
+_BULLET_GROUPED_NUMBER_LINE_RE = re.compile(
+    r"^(?:[^\w\s]+\s*)?(\d{1,3}(?:\.\d{3})+\.\d{1,2})$"
+)
+_PERSIAN_SELL_LINE_RE = re.compile(r"(?im)^[ \t]*سل[ \t]*$")
 _LEVERAGE_RE = re.compile(
     r"(?i)(?:leverage|lev|اهرم|плечо)\s*[:\-]?\s*[^\n]{0,30}?"
     r"(\d+(?:\.\d+)?(?:\s*-\s*\d+(?:\.\d+)?)?\s*[xX×Х])"
@@ -110,9 +142,20 @@ _ENTRY_ALLOWED_WORDS = {
     "to", "or", "and", "at", "now", "market", "entry", "limit", "approx", "around",
     "range", "zone", "price", "buy", "sell", "long", "short", "set", "order",
     "martingale", "with", "the", "on", "by", "via", "ref", "reference",
+    "cmp", "till",
     "تا", "یا", "با", "بازار", "ورود", "قیمت", "محدوده", "حوالی", "تقریبا",
     "по", "рынку", "на", "и", "вход", "цена",
 }
+_SECOND_ENTRY_RE = re.compile(r"(?i)\b(?:2nd|second)\s+entry\s*[:：=\-]?\s*")
+_ENTRY_LIST_START_RE = re.compile(
+    r"(?i)(?:\b(?:entry|entries)|نقاط\s*ورود|نقطه\s*ورود|محدوده\s*ورود|ورود)"
+    r"\s*[:：]?\s*(?:\n[ \t]*)*1\s*\)"
+)
+_LIST_MARKER_RE = re.compile(r"(?<![\d.])\d{1,3}\s*\)")
+_UPDATE_PHRASE_RE = re.compile(
+    r"(?i)\btrade\s+update\b|آپدیت\s+معامله|ورود\s+جدید\s+پس\s+از\s+میانگین|"
+    r"میانگین\s+ورود\s+جدید"
+)
 _CONDITION_RE = re.compile(
     r"(?i)(\(?\s*(?:or|if|after|only\s+if|once|when|در\s*صورت|اگر|وقتی|بعد\s*از|в\s*случае|если)\b[^)\n]{0,100})"
 )
@@ -145,17 +188,17 @@ def _numbers_from(
     values: list[float] = []
     for m in _NUMBER_RE.finditer(seg):
         raw = m.group(1)
-        tail = seg[m.end():m.end() + 4].lstrip()
-        if tail.startswith("%"):
+        tail = seg[m.end():m.end() + 12].lstrip()
+        if tail.startswith(("%", "٪")):
             if allow_percent:
                 values.append(float(raw))
             continue
         if tail[:1] in {"x", "X", "×", "Х", "х"}:
             continue
-        if re.match(r"(?i)^percent\b", tail):
+        if re.match(r"(?i)^(?:percent\b|درصد)", tail):
             continue
         value = float(raw)
-        if value <= 0:
+        if not math.isfinite(value) or value <= 0:
             continue
         values.append(value)
     return values
@@ -175,7 +218,15 @@ def _segment(text: str, start: int, end_re: re.Pattern[str], limit: int) -> str:
     tail = text[start:start + limit]
     match = end_re.search(tail)
     if match:
-        tail = tail[:match.start()]
+        return tail[:match.start()]
+    end = start + len(tail)
+    if end < len(text) and tail and (
+        tail[-1].isdigit() or tail[-1] in ".,"
+    ) and (text[end].isdigit() or text[end] in ".,"):
+        cut = len(tail)
+        while cut > 0 and (tail[cut - 1].isdigit() or tail[cut - 1] in ".,"):
+            cut -= 1
+        tail = tail[:cut]
     return tail
 
 
@@ -205,18 +256,42 @@ def _clean_symbol(raw: str, *, allow_phrase_words: bool = False) -> str | None:
         sym = sym[:-4]
     if not sym or sym.isdigit() or sym in _STABLE_BASES:
         return None
+    if sym in _HARD_SYMBOL_BLACKLIST:
+        return None
     if not allow_phrase_words and sym in _SYMBOL_BLACKLIST:
         return None
     return sym
 
 
 def _extract_symbol(text: str) -> str | None:
+    # A few channels put the ticker after a label ("SCALP TRADE - ETH") or
+    # after a parenthesized alias ("SILVER (XAG)/USDT"). These are explicit
+    # signatures, so only match them when the marker is present.
+    scalp = _SCALP_TRADE_RE.search(text)
+    if scalp:
+        sym = _clean_symbol(scalp.group(1), allow_phrase_words=True)
+        if sym:
+            return sym
+    alias = _ALIAS_PAIR_RE.search(text)
+    if alias:
+        sym = _clean_symbol(alias.group(2), allow_phrase_words=True)
+        if sym:
+            return sym
     # An explicit BASE/QUOTE pair is the strongest evidence, so a coin whose
     # name is also an English word (for example POWER/USDT) is kept here.
     for match in _PAIR_RE.finditer(text):
         base = match.group(1)
         if len(base) == 1 and not base.isupper():
             continue
+        sym = _clean_symbol(base, allow_phrase_words=True)
+        if sym:
+            return sym
+    fiat = _FIAT_PAIR_RE.search(text)
+    if fiat and fiat.group(1).upper() in _FIAT_CODES and fiat.group(2).upper() in _FIAT_CODES:
+        base = fiat.group(1).upper()
+        if base == "USD":
+            # USD is a stable-base token but still a valid base currency in USD/JPY.
+            return base
         sym = _clean_symbol(base, allow_phrase_words=True)
         if sym:
             return sym
@@ -229,10 +304,22 @@ def _extract_symbol(text: str) -> str | None:
         sym = _clean_symbol(match.group(1))
         if sym:
             return sym
+    title = _TITLE_SYMBOL_SIDE_RE.search(text)
+    if title and (
+        _ENTRY_LABEL_RE.search(text)
+        or _STOP_LABEL_RE.search(text)
+        or _TARGET_LABEL_RE.search(text)
+    ):
+        sym = _clean_symbol(title.group(1))
+        if sym:
+            return sym
     for match in _BEFORE_SIDE_RE.finditer(text):
         raw_base = match.group(1)
         # In running prose ("this short setup") lowercase words are not tickers.
         if not raw_base.isupper() or not any(ch.isalpha() for ch in raw_base):
+            continue
+        # Do not treat timeframe tokens such as 4H or 1D as symbols.
+        if re.fullmatch(r"\d{1,2}[HhDdMmWw]", raw_base):
             continue
         sym = _clean_symbol(raw_base)
         if sym:
@@ -267,6 +354,8 @@ def _extract_side(text: str) -> str | None:
         side = _direction_word(word)
         if side:
             return side
+    if _PERSIAN_SELL_LINE_RE.search(cleaned):
+        return "SHORT"
     counts = Counter()
     first_side: str | None = None
     for match in _SIDE_TOKEN_RE.finditer(cleaned):
@@ -277,13 +366,24 @@ def _extract_side(text: str) -> str | None:
                 first_side = side
     if len(counts) == 1:
         return first_side
-    return first_side
+    if first_side:
+        return first_side
+    if re.search(r"(?i)\b(?:buying|buy)\s+setup\b", cleaned):
+        return "LONG"
+    if re.search(r"(?i)\b(?:selling|sell)\s+setup\b", cleaned):
+        return "SHORT"
+    return None
 
 
 _NUMBERED_ENTRY_RE = re.compile(
-    r"(?i)(?:entry\s*#?\d+|(?:نقاط\s*ورود|نقطه\s*ورود|محدوده\s*ورود|ورود)\s*#?\d+"
-    r"|(?:точка\s*входа|вход)\s*#?\d+)\s*[:：=\-]?[ \t]*"
+    r"(?i)(?:(?:entry|точка\s*входа|вход)\s*#?\d+(?![\d.])"
+    r"|(?:نقاط\s*ورود|نقطه\s*ورود|محدوده\s*ورود|ورود|پله)\s*(?:#?\d+(?![\d.])|اول|دوم|سوم|چهارم))"
+    r"\s*[:：=\-]?[ \t]*"
 )
+
+
+def _space_number_after_persian(segment: str) -> str:
+    return re.sub(r"(?<=[\u0600-\u06FF])(?=\d)", " ", segment)
 
 
 def _numbered_entries(text: str) -> list[float]:
@@ -291,9 +391,64 @@ def _numbered_entries(text: str) -> list[float]:
     values: list[float] = []
     for m in _NUMBERED_ENTRY_RE.finditer(text):
         line_end = text.find("\n", m.end())
+        if line_end == -1:
+            line_end = len(text)
+        segment = text[m.end():line_end]
+        if not segment.strip():
+            pos = line_end + 1
+            while pos < len(text):
+                next_end = text.find("\n", pos)
+                if next_end == -1:
+                    next_end = len(text)
+                candidate = text[pos:next_end]
+                if candidate.strip():
+                    if not (_ENTRY_LABEL_RE.match(candidate.strip())
+                            or _NUMBERED_ENTRY_RE.match(candidate.strip())):
+                        segment = candidate
+                    break
+                pos = next_end + 1
+        trimmed, saw_number = _trim_entry_segment(segment)
+        if saw_number:
+            values.extend(_numbers_from(_space_number_after_persian(trimmed)))
+    return _unique(values)
+
+
+def _second_entries(text: str) -> list[float]:
+    values: list[float] = []
+    for m in _SECOND_ENTRY_RE.finditer(text):
+        line_end = text.find("\n", m.end())
         seg = text[m.end():line_end if line_end != -1 else m.end() + 80]
         trimmed, _ = _trim_entry_segment(seg)
         values.extend(_numbers_from(trimmed))
+    return _unique(values)
+
+
+def _numbered_list_entries(text: str) -> list[float]:
+    """Collect a block of numbered entries such as Entry: 1) 0.18 2) 0.17."""
+    start = _ENTRY_LIST_START_RE.search(text)
+    if not start:
+        return []
+    marker_start = text.rfind("1)", start.start(), start.end())
+    if marker_start == -1:
+        return []
+    pos = text.rfind("\n", 0, marker_start) + 1
+    values: list[float] = []
+    while pos < len(text):
+        line_end = text.find("\n", pos)
+        if line_end == -1:
+            line_end = len(text)
+        line = text[pos:line_end]
+        if not line.strip():
+            break
+        markers = list(_LIST_MARKER_RE.finditer(line))
+        if not markers or line[:markers[0].start()].strip():
+            break
+        for idx, marker in enumerate(markers):
+            seg_end = markers[idx + 1].start() if idx + 1 < len(markers) else len(line)
+            seg = line[marker.end():seg_end]
+            trimmed, _ = _trim_entry_segment(seg)
+            values.extend(_numbers_from(trimmed))
+        pos = line_end + 1
     return _unique(values)
 
 
@@ -313,6 +468,13 @@ def _extract_entry(text: str) -> tuple[str, list[float], str | None] | None:
         if values:
             entry_type = "STAGED" if len(values) > 1 else "LIMIT"
             return entry_type, values, None
+    list_entries = _numbered_list_entries(text)
+    if list_entries:
+        entry_type = "STAGED" if len(list_entries) > 1 else "LIMIT"
+        return entry_type, list_entries, None
+    labelled_entries = _numbered_entries(text)
+    if len(labelled_entries) >= 2:
+        return "STAGED", labelled_entries, None
     match = _ENTRY_LABEL_RE.search(text)
     if not match:
         match = _DIRECT_ENTRY_RE.search(text)
@@ -329,6 +491,9 @@ def _extract_entry(text: str) -> tuple[str, list[float], str | None] | None:
         return "STAGED", numbered, _collapse("; ".join(p for p in note_parts if p))
     has_market = bool(re.search(r"(?i)по\s*рынку|\bmarket\b|market\s*price|\binstant\b|قیمت\s*بازار|بازار", raw_seg))
     entries = _unique(_numbers_from(trimmed))
+    second = _second_entries(text)
+    if second:
+        entries = _unique([*entries, *second])
     if has_market:
         if re.search(r"(?i)\bmarket\b", raw_seg):
             note_parts.append("market")
@@ -344,7 +509,7 @@ def _extract_entry(text: str) -> tuple[str, list[float], str | None] | None:
             return None
     elif len(entries) == 1:
         entry_type = "LIMIT"
-    elif re.search(r"(?i)2nd\s+entry|entry\s*(?:#?\d+)|(?:^|\s)\d+\s*\)", raw_seg):
+    elif second or re.search(r"(?i)2nd\s+entry|entry\s*(?:#?\d+)|(?:^|\s)\d+\s*\)", raw_seg):
         entry_type = "STAGED"
     elif re.search(r"(?i)\d\s*(?:-|to|تا)\s*\d", raw_seg):
         entry_type = "ZONE"
@@ -354,21 +519,73 @@ def _extract_entry(text: str) -> tuple[str, list[float], str | None] | None:
     return entry_type, entries, note
 
 
+def _bullet_line_value(line: str) -> float | None:
+    stripped = line.strip()
+    match = _BULLET_NUMBER_LINE_RE.match(stripped)
+    if match:
+        value = float(match.group(1))
+        return value if math.isfinite(value) else None
+    # The same channel sometimes writes BTC-sized prices with dots as
+    # thousands separators, for example 46.683.1. Only accept the
+    # unambiguous digit grouping pattern here.
+    grouped = _BULLET_GROUPED_NUMBER_LINE_RE.match(stripped)
+    if grouped:
+        head, decimals = grouped.group(1).rsplit(".", 1)
+        value = float(head.replace(".", "") + "." + decimals)
+        return value if math.isfinite(value) else None
+    return None
+
+
+def _tp_dot_format_fields(
+    text: str,
+) -> tuple[str | None, list[float], list[float], float | None] | None:
+    """Parse the emoji-bullet Persian template with standalone Tp. and STOP lines.
+
+    This layout is authored by one channel; the markers are required so the
+    rule cannot touch prose or other channel layouts.
+    """
+    tp_match = _TP_DOT_LINE_RE.search(text)
+    stop_match = _TP_DOT_STOP_RE.search(text)
+    if not tp_match or not stop_match or stop_match.start() <= tp_match.start():
+        return None
+    prefix = text[:tp_match.start()]
+    tag = _TAG_RE.search(prefix) or _TAG_RE.search(text)
+    symbol = _clean_symbol(tag.group(1), allow_phrase_words=True) if tag else None
+    entries: list[float] = []
+    for line in prefix.splitlines():
+        value = _bullet_line_value(line)
+        if value is not None and value > 0:
+            entries.append(value)
+    targets: list[float] = []
+    for line in text[tp_match.end():stop_match.start()].splitlines():
+        value = _bullet_line_value(line)
+        if value is not None and value > 0:
+            targets.append(value)
+    stop_value: float | None = None
+    for line in text[stop_match.end():].splitlines():
+        value = _bullet_line_value(line)
+        if value is not None and value > 0:
+            stop_value = value
+            break
+    return symbol, _unique(entries), _unique(targets), stop_value
+
+
 def _extract_stop(text: str) -> tuple[float, str | None, tuple[float, ...]] | None:
     values: list[float] = []
     first_note: str | None = None
     for match in _STOP_LABEL_RE.finditer(text):
-        raw_seg = _segment(text, match.end(), _STOP_END_RE, 140)
+        raw_seg = _space_number_after_persian(_segment(text, match.end(), _STOP_END_RE, 140))
         for m in _NUMBER_RE.finditer(raw_seg):
             raw = m.group(1)
             # Numbered list prefixes such as "1)" or "2:" are not price levels.
             if len(raw) <= 2 and re.match(r"\s*[\):：]", raw_seg[m.end():]):
                 continue
-            tail = raw_seg[m.end():m.end() + 4].lstrip()
-            if tail.startswith("%") or tail[:1] in {"x", "X", "×", "Х", "х"}:
+            tail = raw_seg[m.end():m.end() + 12].lstrip()
+            if (tail.startswith(("%", "٪")) or tail[:1] in {"x", "X", "×", "Х", "х"}
+                    or re.match(r"(?i)^(?:percent\b|درصد)", tail)):
                 continue
             value = float(raw)
-            if value <= 0:
+            if not math.isfinite(value) or value <= 0:
                 continue
             if value not in values:
                 values.append(value)
@@ -390,23 +607,28 @@ _TAKE_PROFIT_LABEL_RE = re.compile(
 
 
 def _extract_targets(text: str) -> tuple[list[Target], str | None]:
-    match = _TAKE_PROFIT_LABEL_RE.search(text)
+    candidates: list[re.Match[str]] = []
+    take_profit = _TAKE_PROFIT_LABEL_RE.search(text)
+    if take_profit is not None:
+        candidates.append(take_profit)
+    for candidate in _TARGET_LABEL_RE.finditer(text):
+        prefix = text[max(0, candidate.start() - 8):candidate.start()].lower()
+        if prefix.endswith("entry ") or prefix.endswith("stop "):
+            continue
+        candidates.append(candidate)
+        break
+    match = min(candidates, key=lambda item: item.start()) if candidates else None
     if match is None:
         # Some channels list targets as emoji bullets without a "target" label.
         bullet_values = _unique([float(v) for v in re.findall(r"⛳\ufe0f?\s*(\d+(?:\.\d+)?)", text)])
         if bullet_values:
             return [Target(value=v, unit="price") for v in bullet_values], None
     if match is None:
-        for candidate in _TARGET_LABEL_RE.finditer(text):
-            prefix = text[max(0, candidate.start() - 8):candidate.start()].lower()
-            if prefix.endswith("entry ") or prefix.endswith("stop "):
-                continue
-            match = candidate
-            break
-    if match is None:
         return [], None
     raw_seg = _segment(text, match.end(), _TARGET_END_RE, 700)
     raw_seg = re.sub(r"(?i)\btp\s*list\b", " ", raw_seg)
+    # "SET TP2 0.4000" otherwise loses the leading zero to the marker regex.
+    raw_seg = re.sub(r"(?i)\bSET\s+(TP\d+)\b\s*", r"\1: ", raw_seg)
     raw_seg = re.sub(r"(?<![\d.])\b[1-9]\b\s+(?=\d)", " ", raw_seg)
     cleaned = _TARGET_MARKERS_RE.sub(" ", raw_seg)
     prices = _unique(_numbers_from(cleaned, allow_percent=False))
@@ -443,6 +665,14 @@ def _extract_leverage(text: str) -> str | None:
     if not match:
         return None
     return re.sub(r"\s+", "", match.group(1)).replace("Х", "x").replace("х", "x").lower()
+
+
+def _is_managed_update(text: str) -> bool:
+    if _UPDATE_PHRASE_RE.search(text):
+        return True
+    entry_labels = len(re.findall(r"(?i)\bentry\s*:", text))
+    stop_labels = len(re.findall(r"(?i)\b(?:stop\s*loss|sl)\s*:", text))
+    return entry_labels >= 2 and stop_labels >= 2
 
 
 def _classify_body(text: str) -> str:
@@ -505,6 +735,17 @@ def parse_signal(text: str) -> ParseResult:
     entry = _extract_entry(normalized)
     stop = _extract_stop(normalized)
     targets, target_note = _extract_targets(normalized)
+    tp_dot = _tp_dot_format_fields(normalized)
+    if tp_dot is not None:
+        dot_symbol, dot_entries, dot_targets, dot_stop = tp_dot
+        symbol = dot_symbol or symbol
+        if dot_entries:
+            entry = ("STAGED" if len(dot_entries) > 1 else "LIMIT", dot_entries, None)
+        else:
+            entry = None
+        stop = (dot_stop, None, ()) if dot_stop is not None else None
+        targets = [Target(value=value, unit="price") for value in dot_targets]
+        target_note = None
     leverage = _extract_leverage(normalized)
 
     if (
@@ -549,6 +790,9 @@ def parse_signal(text: str) -> ParseResult:
         body_type = _classify_body(normalized)
         message_type = "INCOMPLETE" if body_type == "SIGNAL" else "NON_SIGNAL"
         return ParseResult(message_type, None, tuple(missing))
+
+    if _is_managed_update(normalized):
+        return ParseResult("NON_SIGNAL", None, ("update_post",))
 
     assert symbol is not None and side is not None and entry is not None and stop is not None
     entry_type, entries, entry_note = entry

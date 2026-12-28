@@ -2,27 +2,71 @@
 
 A Python collector for Telegram trading channels. It reads messages through
 Telethon (MTProto), extracts complete trading signals with rule-based parsing,
-and stores the raw messages and parsed signals in PostgreSQL.
+and stores raw messages and parsed signals in PostgreSQL.
 
-Right now this is a command-line tool and a local database. There is no web
-panel or public API yet.
+This is a command-line tool and a local database. There is no web panel,
+public API or automated trading.
 
-## What it does
+## How it works
 
-The collector works with a regular Telegram user session and a local SOCKS5
-proxy. `collect-history` saves older channel messages in `history_messages`,
-while `listen` handles new messages, edits and deletions. When the connection
-drops, it reconnects, runs Telethon's `catch_up`, and checks recent history to
-recover missed messages.
+The collector uses a regular Telegram user session and a local SOCKS5 proxy.
+Each channel flows through four stages: collect, clean, parse and store.
 
-The parser recognizes complete signals with symbol, direction, entry, stop loss
-and targets. It supports several channel formats, including numbered targets
-and multiple entries or stops. Result updates, analysis posts, ads, locked
-placeholders and incomplete messages are ignored. Forwarded posts are skipped
-during history and live collection, so forwarded VIP signals are not stored or
-parsed.
+```mermaid
+flowchart LR
+    TG[Telegram channels] --> COL[Collector: history and live]
+    COL --> RAW[Raw messages]
+    RAW --> P[parse_signal: rule-based parser]
+    P -->|complete signal| SIG[history_signals or live_signals]
+    P -->|incomplete, ad, update or result| SKIP[Not stored as a signal]
+```
 
-There are 69 offline tests using fake Telegram and database objects.
+1. **Connect to Telegram.** `login` creates a local user session; `check`
+   verifies the connection and proxy.
+2. **Collect older posts.** `collect-history` reads up to the requested number
+   of messages per source and stores them in `history_messages`. Forwarded
+   posts are skipped, and each channel keeps a checkpoint in
+   `history_sync_state`.
+3. **Watch live channels.** `listen` handles new messages, edits and deletions.
+   The first time a channel is monitored, `live_started_at` is pinned; messages
+   before it are history and everything at or after it is live. When the
+   connection drops, the listener reconnects, runs Telethon's `catch_up` and
+   scans recent history to recover missed messages.
+4. **Parse each message.** The text is normalized and passed to `parse_signal()`.
+   The parser returns either a complete signal, an incomplete parse, or a
+   non-signal. Only complete signals are written to the signal tables, with the
+   raw message text and parser version recorded. `extract-signals` can safely
+   re-parse stored messages after a parser update.
+5. **Stay separated.** History and live data live in separate tables, so a
+   history backfill never overwrites a live observation or turns old posts into
+   fresh signals. Live edits and deletions are stored as events and never
+   rewrite the first parsed signal row.
+
+## What counts as a signal
+
+The parser is deterministic and rule-based: every number comes from the
+message text, and nothing is invented. Numbers and labels are read from a
+normalized copy of the post.
+
+- **Required fields:** symbol, direction, entry, stop loss and at least one
+  target. Messages missing a field stay incomplete and are not stored as
+  signals.
+- **Supported formats:** English and Persian templates, numbered entries and
+  targets, multiple targets and stops, staged entries, `SET TP1/TP2/TP3`,
+  `2nd ENTRY`, `Tp.`/`STOP` emoji layouts, scalping posts and symbols that start
+  with a digit such as `1INCH` or `1000CAT`.
+- **All markets count:** crypto, forex, metals and commodities are all valid.
+  For example `SILVER (XAG)/USDT` is stored with symbol `XAG` and `EUR/CAD` with
+  symbol `EUR`; a signal is never skipped just because it is not a
+  cryptocurrency.
+- **Ignored on purpose:** forwarded posts, channel results, profit/loss
+  reports, ads, locked placeholders, trade updates, average-entry/new-entry
+  updates, analyses and multi-scenario update posts.
+- **Safety checks:** percentage values such as `stop 2%` are not stored as a
+  price stop loss. Posts with levels that contradict the stated direction are
+  kept but marked with warnings. When direction is not stated, it may be
+  inferred from stop and target levels and marked with
+  `side_inferred_from_levels`.
 
 ## Data layout
 
@@ -89,6 +133,9 @@ Other common commands:
 .venv\Scripts\python.exe -m pytest -q
 ```
 
+Before starting a listener, check that no other listener is already running:
+one Telegram session must not be used by two processes at the same time.
+
 ## Project layout
 
 - `src/cli.py`: command-line entry points and plain-text output
@@ -104,20 +151,39 @@ Other common commands:
 - `src/extraction/pipeline.py`: stores parsed signals in the signal tables
 - `tests/`: offline tests with fake Telegram and database objects
 
-## Data status (development, 2026-12-27)
+## Development workflow
 
-This is still a test snapshot, not a full production archive:
+There are 88 offline tests using fake Telegram and database objects.
 
-- 19 channels are joined and pinned to live monitoring: 6 from 2026-12-26
-  19:00 Tehran and 13 from 20:08. Another 26 of 45 eligible channels have not
-  been joined yet. See [channels.md](channels.md) for the current list.
-- History is not complete. It covers a 14-day evaluation window (11 to 26
-  December) plus some older partial rows for a few channels, and it was
-  collected while the laptop was running.
-- Live monitoring has only run in short test windows: a 3-minute check, a
-  2-hour overnight run and several restarts.
-- `live_signals` stores the first parsed version of each signal. The first
-  duplicate copy is normally deleted by the channel and marked with
+Parser changes follow a strict safety workflow, recorded in `AGENTS.md`:
+
+1. Save the current parser output for all saved samples as a baseline.
+2. Add a narrow rule that activates only on its own marker or signature.
+3. Re-parse every saved sample and compare output line by line with the
+   baseline; reject or tighten any rule that breaks a previously correct
+   signal.
+4. Add a test for each new format next to regression tests for old formats.
+
+## Data status (development, 2026-12-28)
+
+This is still a local development snapshot, not a hosted production archive:
+
+- 34 channels are joined and muted: 18 were reviewed on 2026-12-27 and are in
+  the live setup; 16 more were joined on the evening of 2026-12-27 and reviewed
+  on 2026-12-28. Ten earlier candidates (`suncrypto_trading_alerts`,
+  `dongangfreesignals`, `cfday123`, `algotahlil`, `learn2tradectypto`,
+  `climaxpy`, `CryptoSignalsCCK`, `whale_tank_crypto`,
+  `freesignalscryptotrade`, `s101t`) were removed at the owner's request.
+  `btc_tat` and `topsignal0_100` received parser fixes on 2026-12-28, followed
+  by a full parser and code debug pass the same day.
+  See [channels.md](channels.md) and [channel_review.md](channel_review.md).
+- History was collected for all 34 active channels (up to 1,000 newest
+  messages per source per run, forwarded messages skipped). The database holds
+  28,659 history messages and 7,778 history signals in total, including
+  earlier rows from legacy sources.
+- The latest live monitoring run covered all 34 active sources with parser
+  version 7 (2026-12-28). `live_signals` stores the first parsed version of
+  each signal; duplicate copies that the channel later deletes are marked with
   `deleted_at`.
 - Some channels, especially CryptoBigStar_Signal, need direction inferred from
   stop and target levels. Those rows carry `side_inferred_from_levels` in
@@ -130,6 +196,11 @@ This is still a test snapshot, not a full production archive:
   deleted content.
 - Deletions during a full disconnect are found only inside the reconnection
   scan range. Older history deletions need a full rescan.
+- Duplicate signals across channels or between spot and futures are not
+  de-duplicated yet.
+- Two edge cases are intentionally left alone because no active channel uses
+  them: decimal prices written with a comma (`0,123`) and a trailing dot at the
+  end of a number in multi-line posts.
 
 See `docs/decisions/001-telegram-ingestion.md` for the Telegram ingestion
 decision.

@@ -13,6 +13,7 @@ _DIGIT_UNDERSCORE_RE = re.compile(r"(?<=\d)_(?=\d)")
 _THOUSANDS_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 _SPACES_RE = re.compile(r"[ \t\u00a0\u200c\u200e\u200f]+")
 _BLANK_LINES_RE = re.compile(r"\n{3,}")
+_SENTENCE_PERIOD_RE = re.compile(r"(?<=\d)\.(?=\s*$)")
 
 
 def normalize_text(text: str) -> str:
@@ -28,5 +29,6 @@ def normalize_text(text: str) -> str:
     s = _THOUSANDS_RE.sub("", s)
     s = _SPACES_RE.sub(" ", s)
     s = "\n".join(line.strip() for line in s.split("\n"))
+    s = _SENTENCE_PERIOD_RE.sub("", s)
     s = _BLANK_LINES_RE.sub("\n\n", s)
     return s.strip()

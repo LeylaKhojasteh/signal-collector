@@ -11,7 +11,7 @@ from typing import Any
 
 from .parser import parse_signal
 
-PARSER_VERSION = "5"
+PARSER_VERSION = "7"
 
 
 @dataclass(frozen=True)

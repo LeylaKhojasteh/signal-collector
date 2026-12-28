@@ -383,6 +383,7 @@ async def reconcile_source(
                     db.add_live_event(channel_id, mid, kind="edit", text=row.text,
                                       published_at=row.published_at,
                                       edited_at=row.edited_at or now, recorded_at=now)
+                    store_live_signal(db, channel_id, mid, row.text, row.published_at)
                     counts["edits"] += 1
                 else:
                     counts["skipped"] += 1

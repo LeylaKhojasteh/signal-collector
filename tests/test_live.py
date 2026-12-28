@@ -578,6 +578,28 @@ def test_reconcile_routes_by_monitoring_start():
     assert (111, 13) not in db.history and db.messages[(111, 13)]["text"] == "target hit"
 
 
+def test_reconcile_edit_can_complete_a_live_signal():
+    db = FakeLiveDB()
+    settings = make_settings()
+    started = NOW - timedelta(hours=1)
+    db.ensure_live_started(111, started)
+    db.live_state[111]["last_message_id"] = 10
+    process_new_message(
+        db, 111, make_msg(11, "setup pending", date=NOW - timedelta(minutes=5)),
+        settings=settings, now=NOW,
+    )
+    assert (111, 11) not in db.signals
+    entity = SimpleNamespace(id=111, username="chan", title="Chan")
+    client = FakeReconcileClient([[
+        make_msg(11, UNICODE_TEXT, date=NOW - timedelta(minutes=5), edit_date=NOW),
+    ]])
+    counts = asyncio.run(reconcile_source(client, db, entity, settings=settings))
+    assert counts["edits"] == 1 and counts["live_new"] == 0
+    assert db.events[-1]["message_id"] == 11 and db.events[-1]["kind"] == "edit"
+    assert db.messages[(111, 11)]["text"] == "setup pending"
+    assert (111, 11) in db.signals
+
+
 def test_run_loop_retries_connect_after_native_reconnect_gives_up(monkeypatch):
     import src.collectors.live as live_module
 

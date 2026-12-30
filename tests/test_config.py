@@ -16,7 +16,6 @@ def test_defaults_and_types():
     assert settings.api_id == 123456
     assert settings.proxy == ("socks5", "127.0.0.1", 23334)
     assert settings.session_path == PROJECT_ROOT / "sessions" / "signal_collector.session"
-    assert settings.probe_sources == ()
     assert settings.probe_max_messages == 5000
     assert settings.probe_delay_seconds == 0.3
     assert settings.flood_sleep_threshold == 30
@@ -27,15 +26,15 @@ def test_parse_proxy_and_sources():
     env = dict(BASE_ENV)
     env.update({
         "TELEGRAM_PROXY": "socks5://127.0.0.1:12345",
-        "TELEGRAM_PROBE_SOURCES": "@first, -1002409572629, second",
         "TELEGRAM_PROBE_MAX_MESSAGES": "250",
         "TELEGRAM_PROBE_DELAY": "1.5",
         "TELEGRAM_SESSION_PATH": "var/custom.session",
+        "LIVE_CATCH_UP_WAIT_SECONDS": "7.5",
     })
     settings = Settings.from_env(environ=env)
     assert settings.proxy == ("socks5", "127.0.0.1", 12345)
-    assert settings.probe_sources == ("first", -1002409572629, "second")
     assert settings.probe_max_messages == 250
+    assert settings.live_catch_up_wait_seconds == 7.5
     assert settings.probe_delay_seconds == 1.5
     assert settings.session_path == PROJECT_ROOT / "var" / "custom.session"
     assert settings.session_path.is_absolute()
@@ -75,3 +74,17 @@ def test_secrets_hidden_in_repr():
 def test_parse_sources_empty_items():
     assert parse_sources("") == ()
     assert parse_sources(" , @a , ") == ("a",)
+
+
+def test_crypto_benchmark_exchange_is_configurable_and_crypto_only():
+    settings = Settings.from_env(environ=dict(BASE_ENV))
+    assert settings.crypto_benchmark_exchange == "BINANCE"
+    assert settings.benchmark_exchange_for("CRYPTO") == "BINANCE"
+    assert settings.benchmark_exchange_for("FOREX") is None
+    assert settings.benchmark_exchange_for("METAL") is None
+    assert settings.benchmark_exchange_for("COMMODITY") is None
+    assert settings.benchmark_exchange_for(None) is None
+
+    custom = Settings.from_env(environ=dict(BASE_ENV, CRYPTO_BENCHMARK_EXCHANGE="okx"))
+    assert custom.crypto_benchmark_exchange == "OKX"
+    assert custom.benchmark_exchange_for("CRYPTO") == "OKX"

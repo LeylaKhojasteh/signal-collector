@@ -7,14 +7,88 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import os
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Iterable
 
-from telethon import TelegramClient
+from telethon import TelegramClient, utils
 from telethon.errors import FloodWaitError, SessionPasswordNeededError
+from telethon.tl.types import Channel, Chat, PeerChannel, User
 
 from src.config import Settings
+
+
+class SessionLockError(RuntimeError):
+    """Raised when another process already owns the Telegram session."""
+
+
+class SessionLock:
+    """Process-level exclusive lock for one Telethon session file.
+
+    Telethon's SQLite session must never be opened by two collectors at once.
+    The OS releases the lock automatically if the process dies.
+    """
+
+    def __init__(self, session_path: Path | str) -> None:
+        self.path = Path(str(session_path) + ".lock")
+        self._fh: Any = None
+
+    def acquire(self) -> "SessionLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.path, "a+b")
+        try:
+            fh.seek(0)
+            if not fh.read(1):
+                fh.write(b"0")
+                fh.flush()
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            fh.close()
+            raise SessionLockError(
+                "Telegram session is already in use by another process; "
+                "stop the other collector before starting this one"
+            ) from exc
+        fh.seek(0)
+        fh.truncate()
+        fh.write(str(os.getpid()).encode("ascii"))
+        fh.flush()
+        self._fh = fh
+        return self
+
+    def release(self) -> None:
+        fh, self._fh = self._fh, None
+        if fh is None:
+            return
+        try:
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            fh.close()
+
+    def __enter__(self) -> "SessionLock":
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
 
 
 @dataclass(frozen=True)
@@ -47,11 +121,57 @@ def is_forwarded_message(msg: Any) -> bool:
     return getattr(msg, "fwd_from", None) is not None or getattr(msg, "forward", None) is not None
 
 
+def message_text(msg: Any) -> str | None:
+    """Return the original unformatted message content when available."""
+    raw = getattr(msg, "raw_text", None)
+    if isinstance(raw, str) and raw != "":
+        return raw
+    text = getattr(msg, "text", None)
+    if isinstance(text, str) and text != "":
+        return text
+    return None
+
+
+def is_channel_entity(entity: Any) -> bool:
+    """Validate that a resolved peer is a broadcast channel or supergroup.
+
+    Real Telethon entities are checked with isinstance. Lightweight test doubles
+    without Telegram identity fields are accepted; user/chat-like objects are not.
+    """
+    if isinstance(entity, Channel):
+        return True
+    if isinstance(entity, (User, Chat)):
+        return False
+    cls_name = type(entity).__name__
+    if cls_name in {"User", "Chat", "UserEmpty", "ChatForbidden", "ChatEmpty"}:
+        return False
+    if cls_name in {"Channel", "ChannelForbidden"}:
+        return True
+    if any(hasattr(entity, attr) for attr in ("first_name", "last_name", "phone", "bot")):
+        return False
+    return True
+
+
+def event_channel_id(event: Any) -> int | None:
+    """Return the channel id only when the event's peer is actually a channel."""
+    chat_id = getattr(event, "chat_id", None)
+    if chat_id is None:
+        return None
+    try:
+        real_id, peer_type = utils.resolve_id(int(chat_id))
+    except Exception:  # noqa: BLE001
+        return None
+    if peer_type is not PeerChannel:
+        return None
+    return int(real_id)
+
+
 def build_client(settings: Settings, *, catch_up: bool = False) -> TelegramClient:
     """Create the project's own Telethon client and session.
 
-    ``catch_up=True`` enables Telethon's native update-state handling (message box +
-    ``updates.getDifference`` via ``client.catch_up()``); used by the live listener.
+    Native catch-up is enabled explicitly after event handlers are registered;
+    enabling ``catch_up=True`` at construction can dispatch recovered updates
+    before the collector has registered its handlers.
     """
     settings.session_path.parent.mkdir(parents=True, exist_ok=True)
     return TelegramClient(

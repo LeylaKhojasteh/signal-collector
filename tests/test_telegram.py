@@ -187,3 +187,41 @@ def test_cli_format_probe_result_no_content():
     bad = tg.ProbeResult(source="chan", accessible=False, error="FloodWaitError: wait 10s required")
     text = format_probe_result(bad)
     assert "Access: no" in text and "FloodWaitError" in text
+
+def test_session_lock_prevents_concurrent_session_open(tmp_path):
+    from src.collectors.telegram import SessionLock, SessionLockError
+
+    path = tmp_path / "collector.session"
+    first = SessionLock(path)
+    second = SessionLock(path)
+    first.acquire()
+    try:
+        with pytest.raises(SessionLockError):
+            second.acquire()
+    finally:
+        first.release()
+    second.acquire()
+    second.release()
+
+
+def test_event_channel_id_rejects_private_chats_and_basic_groups():
+    assert tg.event_channel_id(SimpleNamespace(chat_id=-1000000000111)) == 111
+    assert tg.event_channel_id(SimpleNamespace(chat_id=55555)) is None
+    assert tg.event_channel_id(SimpleNamespace(chat_id=-12345)) is None
+    assert tg.event_channel_id(SimpleNamespace(chat_id=None)) is None
+
+
+def test_is_channel_entity_rejects_users_and_chats():
+    from telethon.tl.types import Chat, User
+
+    assert tg.is_channel_entity(SimpleNamespace(id=1, username="chan", title="Chan")) is True
+    assert tg.is_channel_entity(SimpleNamespace(id=1, first_name="Someone")) is False
+    assert tg.is_channel_entity(object.__new__(User)) is False
+    assert tg.is_channel_entity(object.__new__(Chat)) is False
+
+
+def test_message_text_prefers_raw_text_and_preserves_unicode():
+    msg = SimpleNamespace(text="formatted", raw_text="متن اصلی raw")
+    assert tg.message_text(msg) == "متن اصلی raw"
+    assert tg.message_text(SimpleNamespace(text="only formatted", raw_text=None)) == "only formatted"
+    assert tg.message_text(SimpleNamespace(text=None, raw_text=None)) is None

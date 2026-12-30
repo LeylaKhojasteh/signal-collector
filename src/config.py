@@ -17,6 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ENV_FILE = PROJECT_ROOT / ".env"
 DEFAULT_PROXY = "socks5://127.0.0.1:23334"
 DEFAULT_SESSION_PATH = "sessions/signal_collector.session"
+DEFAULT_CRYPTO_BENCHMARK_EXCHANGE = "BINANCE"
 
 
 class ConfigError(ValueError):
@@ -74,7 +75,6 @@ class Settings:
     phone: str = field(default="", repr=False)
     session_path: Path = PROJECT_ROOT / DEFAULT_SESSION_PATH
     proxy: tuple[str, str, int] = ("socks5", "127.0.0.1", 23334)
-    probe_sources: tuple[str | int, ...] = ()
     probe_max_messages: int = 5000
     probe_delay_seconds: float = 0.3
     flood_sleep_threshold: int = 30
@@ -82,12 +82,17 @@ class Settings:
     database_url: str = field(default="", repr=False)
     collect_history_limit: int = 1000
     collect_batch_size: int = 100
-    history_archive_page_size: int = 100
-    history_archive_commit_size: int = 500
-    history_archive_request_delay_seconds: float = 1.0
     live_listen_seconds: int = 60
     live_catch_up_limit: int = 200
     live_catch_up_interval: float = 0.0
+    live_catch_up_wait_seconds: float = 15.0
+    crypto_benchmark_exchange: str = DEFAULT_CRYPTO_BENCHMARK_EXCHANGE
+
+    def benchmark_exchange_for(self, asset_class: str | None) -> str | None:
+        """Benchmark venue for future crypto backtesting; None for other assets."""
+        if (asset_class or "").strip().upper() != "CRYPTO":
+            return None
+        return self.crypto_benchmark_exchange
 
     def require_database_url(self) -> str:
         if not self.database_url:
@@ -121,7 +126,6 @@ class Settings:
             session_path = PROJECT_ROOT / session_path
 
         proxy = parse_proxy(environ.get("TELEGRAM_PROXY") or DEFAULT_PROXY)
-        sources = parse_sources(environ.get("TELEGRAM_PROBE_SOURCES") or "")
 
         return cls(
             api_id=api_id,
@@ -129,7 +133,6 @@ class Settings:
             phone=(environ.get("TELEGRAM_PHONE") or "").strip(),
             session_path=session_path,
             proxy=proxy,
-            probe_sources=sources,
             probe_max_messages=_env_int(environ, "TELEGRAM_PROBE_MAX_MESSAGES", 5000),
             probe_delay_seconds=_env_float(environ, "TELEGRAM_PROBE_DELAY", 0.3),
             flood_sleep_threshold=_env_int(environ, "TELEGRAM_FLOOD_SLEEP_THRESHOLD", 30),
@@ -137,12 +140,14 @@ class Settings:
             database_url=(environ.get("DATABASE_URL") or "").strip(),
             collect_history_limit=_env_int(environ, "COLLECT_HISTORY_LIMIT", 1000),
             collect_batch_size=_env_int(environ, "COLLECT_BATCH_SIZE", 100),
-            history_archive_page_size=_env_int(environ, "HISTORY_ARCHIVE_PAGE_SIZE", 100),
-            history_archive_commit_size=_env_int(environ, "HISTORY_ARCHIVE_COMMIT_SIZE", 500),
-            history_archive_request_delay_seconds=_env_float(
-                environ, "HISTORY_ARCHIVE_REQUEST_DELAY", 1.0
-            ),
             live_listen_seconds=_env_int(environ, "LIVE_LISTEN_SECONDS", 60),
             live_catch_up_limit=_env_int(environ, "LIVE_CATCH_UP_LIMIT", 200),
             live_catch_up_interval=_env_float(environ, "LIVE_CATCH_UP_INTERVAL", 0.0),
+            live_catch_up_wait_seconds=_env_float(
+                environ, "LIVE_CATCH_UP_WAIT_SECONDS", 15.0
+            ),
+            crypto_benchmark_exchange=(
+                (environ.get("CRYPTO_BENCHMARK_EXCHANGE") or "").strip()
+                or DEFAULT_CRYPTO_BENCHMARK_EXCHANGE
+            ).upper(),
         )

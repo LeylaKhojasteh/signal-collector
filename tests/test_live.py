@@ -12,7 +12,7 @@ from src.collectors.live import (
     run_live_listen,
 )
 from src.config import Settings
-from src.database.postgres import LiveState
+from src.database.postgres import LiveState, MessageRow
 
 BASE_ENV = {"TELEGRAM_API_ID": "123456", "TELEGRAM_API_HASH": "test-hash-value"}
 NOW = datetime(2026, 12, 21, 20, 0, tzinfo=timezone.utc)
@@ -55,9 +55,12 @@ class FakeLiveDB:
         key = (row.channel_id, row.message_id)
         if key in self.messages:
             return False
-        self.messages[key] = dict(text=row.text, published_at=row.published_at,
-                                  received_at=row.received_at, edited_at=row.edited_at,
-                                  deleted_at=None)
+        self.messages[key] = dict(
+            text=row.text, published_at=row.published_at,
+            received_at=row.received_at, edited_at=row.edited_at,
+            deleted_at=None, is_forwarded=getattr(row, "is_forwarded", False),
+            origin=getattr(row, "origin", "live_observed"),
+        )
         return True
 
     def get_live_message(self, channel_id, message_id):
@@ -76,6 +79,19 @@ class FakeLiveDB:
                 self.history[key] = row
                 inserted += 1
         return inserted
+
+    def update_history_message(self, channel_id, message_id, *, text, edited_at=None):
+        row = self.history.get((channel_id, message_id))
+        if row is None:
+            return False
+        self.history[(channel_id, message_id)] = type(row)(
+            channel_id=row.channel_id, message_id=row.message_id, text=text,
+            published_at=row.published_at, received_at=row.received_at,
+            edited_at=edited_at or row.edited_at,
+            is_forwarded=getattr(row, "is_forwarded", False),
+            origin=getattr(row, "origin", "backfill"),
+        )
+        return True
 
     def insert_live_signal(self, row):
         key = (row["channel_id"], row["message_id"])
@@ -104,7 +120,17 @@ class FakeLiveDB:
                       and row.get("deleted_at") is None)
 
     def add_live_event(self, channel_id, message_id, **kwargs):
-        self.events.append(dict(channel_id=channel_id, message_id=message_id, **kwargs))
+        event = dict(channel_id=channel_id, message_id=message_id, **kwargs)
+        for existing in self.events:
+            if (
+                existing.get("channel_id") == channel_id
+                and existing.get("message_id") == message_id
+                and existing.get("kind") == event.get("kind")
+                and existing.get("text") == event.get("text")
+                and existing.get("edited_at") == event.get("edited_at")
+            ):
+                return
+        self.events.append(event)
 
     def record_history_difference(self, channel_id, message_id, **kwargs):
         self.differences.append(dict(channel_id=channel_id, message_id=message_id, **kwargs))
@@ -185,25 +211,27 @@ def test_process_new_message_stores_unicode_and_detects_duplicates():
     assert db.live_state[111]["last_message_id"] == 101
 
 
-def test_forwarded_messages_are_skipped_in_live_and_reconcile():
+def test_forwarded_messages_are_stored_raw_but_never_signals():
     db = FakeLiveDB()
     settings = make_settings()
     stats = LiveStats(started_at=NOW)
     fwd = make_msg(10, UNICODE_TEXT, date=NOW, fwd_from=object())
-    assert process_new_message(db, 111, fwd, settings=settings, stats=stats, now=NOW) is False
-    assert db.messages == {} and db.signals == {}
+    assert process_new_message(db, 111, fwd, settings=settings, stats=stats, now=NOW) is True
+    assert db.messages[(111, 10)]["is_forwarded"] is True
+    assert db.signals == {}
     assert stats.forwarded_skipped == 1
 
-    process_edited_message(db, 111, make_msg(11, UNICODE_TEXT, edit_date=NOW, fwd_from=object()),
+    process_edited_message(db, 111, make_msg(10, UNICODE_TEXT, edit_date=NOW, fwd_from=object()),
                            settings=settings, stats=stats, now=NOW)
-    assert db.messages == {} and db.events == [] and db.signals == {}
+    assert db.events == [] and db.signals == {}
     assert stats.forwarded_skipped == 2
 
     entity = SimpleNamespace(id=111, username="chan", title="Chan")
     collector = LiveCollector(None, db, settings, {111: entity}, print_fn=lambda _line: None)
     asyncio.run(collector.on_new_message(_event(marked(111), message=make_msg(
         12, UNICODE_TEXT, date=NOW, fwd_from=object()))))
-    assert db.messages == {} and db.signals == {}
+    assert (111, 12) in db.messages and db.messages[(111, 12)]["is_forwarded"] is True
+    assert db.signals == {}
     assert collector.stats.forwarded_skipped == 1
 
     db.ensure_live_started(111, NOW - timedelta(hours=1))
@@ -214,9 +242,10 @@ def test_forwarded_messages_are_skipped_in_live_and_reconcile():
         make_msg(23, UNICODE_TEXT, date=NOW - timedelta(minutes=3)),
     ]])
     counts = asyncio.run(reconcile_source(client, db, entity, settings=settings, stats=stats))
-    assert counts["live_new"] == 2 and counts["forwarded"] == 1 and counts["skipped"] == 1
+    assert counts["live_new"] == 3 and counts["forwarded"] == 1 and counts["skipped"] == 0
     assert counts["last_id"] == 23 and db.live_state[111]["last_message_id"] == 23
-    assert (111, 21) in db.messages and (111, 22) not in db.messages and (111, 23) in db.messages
+    assert (111, 21) in db.messages and (111, 22) in db.messages and (111, 23) in db.messages
+    assert db.messages[(111, 22)]["is_forwarded"] is True
     assert (111, 22) not in db.signals and (111, 23) in db.signals
     assert stats.forwarded_skipped == 3
 
@@ -710,3 +739,154 @@ def test_live_settings_parsing():
     assert settings.live_listen_seconds == 90
     assert settings.live_catch_up_limit == 40
     assert settings.live_catch_up_interval == 5.5
+
+def test_old_message_replay_and_edit_never_enter_live_or_create_signal():
+    db = FakeLiveDB()
+    settings = make_settings()
+    started = NOW - timedelta(hours=1)
+    db.ensure_live_started(111, started)
+    old_published = NOW - timedelta(hours=2)
+    old_msg = make_msg(50, "old history text", date=old_published)
+    db.insert_history_messages([MessageRow(
+        channel_id=111, message_id=50, text="old history text",
+        published_at=old_published, received_at=NOW, edited_at=None,
+        is_forwarded=False, origin="backfill",
+    )])
+    stats = LiveStats(started_at=NOW)
+    assert process_new_message(db, 111, old_msg, settings=settings, stats=stats, now=NOW) is False
+    assert stats.routed_history == 1
+    assert (111, 50) not in db.messages and (111, 50) not in db.signals
+
+    process_edited_message(
+        db, 111, make_msg(50, UNICODE_TEXT, date=old_published, edit_date=NOW),
+        settings=settings, stats=stats, now=NOW,
+    )
+    assert (111, 50) not in db.messages and (111, 50) not in db.signals
+    assert db.events == []
+    assert db.history[(111, 50)].text == UNICODE_TEXT
+    assert stats.routed_history == 2
+
+
+def test_out_of_order_edit_does_not_create_orphan_live_signal():
+    db = FakeLiveDB()
+    process_edited_message(
+        db, 111, make_msg(9, UNICODE_TEXT, date=NOW, edit_date=NOW),
+        settings=make_settings(), now=NOW,
+    )
+    assert (111, 9) not in db.messages
+    assert (111, 9) not in db.signals
+    assert [(e["message_id"], e["kind"]) for e in db.events] == [(9, "edit")]
+
+
+def test_repeated_delete_events_do_not_duplicate_evidence():
+    db = FakeLiveDB()
+    process_new_message(db, 111, make_msg(300, UNICODE_TEXT, date=NOW), settings=make_settings(), now=NOW)
+    process_deleted_messages(db, 111, [300, 301], now=NOW)
+    process_deleted_messages(db, 111, [300, 301], now=NOW)
+    assert [(e["message_id"], e["kind"]) for e in db.events] == [(300, "delete"), (301, "delete")]
+    assert db.messages[(111, 300)]["deleted_at"] == NOW
+
+
+def test_truncated_reconciliation_is_not_marked_caught_up(monkeypatch):
+    import src.collectors.live as live_module
+
+    monkeypatch.setattr(live_module, "MAX_RECONCILE_PAGES", 1)
+    db = FakeLiveDB()
+    process_new_message(db, 111, make_msg(10, "base"), settings=make_settings(), now=NOW)
+    db.live_state[111]["last_message_id"] = 10
+    entity = SimpleNamespace(id=111, username="chan", title="Chan")
+    client = FakeReconcileClient([[make_msg(11, "a"), make_msg(12, "b")], [make_msg(13, "c")]])
+    counts = asyncio.run(reconcile_source(client, db, entity, settings=make_settings(live_catch_up_limit=2)))
+    assert counts["truncated"] is True
+    assert counts["last_id"] == 12
+    assert db.live_state[111]["last_message_id"] == 12
+    assert db.live_state[111]["caught_up_at"] is None
+    assert db.live_state[111]["status"] == "truncated"
+
+    client2 = FakeReconcileClient([[make_msg(13, "c")]])
+    counts2 = asyncio.run(reconcile_source(client2, db, entity, settings=make_settings(live_catch_up_limit=2)))
+    assert counts2["truncated"] is False
+    assert counts2["new"] == 1
+    assert db.live_state[111]["last_message_id"] == 13
+    assert db.live_state[111]["caught_up_at"] is not None
+    assert db.live_state[111]["status"] == "ok"
+
+
+def test_native_catch_up_waits_for_async_update_dispatch(monkeypatch):
+    import src.collectors.live as live_module
+
+    monkeypatch.setattr(live_module, "UPDATE_IDLE_STABLE_SECONDS", 0.02)
+    monkeypatch.setattr(live_module, "UPDATE_POLL_SECONDS", 0.01)
+
+    db = FakeLiveDB()
+    entity = SimpleNamespace(id=111, username="allowed", title="Allowed")
+
+    class AsyncUpdateClient(FakeRunClientWithSender):
+        def __init__(self):
+            super().__init__([])
+            self._updates_queue = asyncio.Queue()
+            self._message_box = SimpleNamespace(getting_diff_for=set())
+            self._event_handler_tasks = set()
+
+        async def catch_up(self):
+            self.calls.append(("catch_up",))
+            await self._updates_queue.put("UpdatesTooLong")
+
+        async def process_later(self):
+            await asyncio.sleep(0.08)
+            while not self._updates_queue.empty():
+                self._updates_queue.get_nowait()
+
+    async def scenario():
+        client = AsyncUpdateClient()
+        collector = LiveCollector(client, db, make_settings(), {111: entity}, print_fn=lambda _: None)
+        task = asyncio.create_task(client.process_later())
+        await collector.native_catch_up()
+        done_before = task.done()
+        await task
+        return done_before, collector.stats
+
+    done_before, stats = asyncio.run(scenario())
+    assert done_before is True
+    assert stats.native_catch_up_calls == 1
+    assert stats.errors == []
+
+
+def test_graceful_shutdown_runs_final_reconcile_and_returns_stats():
+    db = FakeLiveDB()
+    entity = SimpleNamespace(id=111, username="allowed", title="Allowed")
+    client = FakeRunClientWithSender([[]])
+    settings = make_settings(live_catch_up_interval=0.0)
+    printed = []
+    collector = LiveCollector(client, db, settings, {111: entity}, {111: "@allowed"}, print_fn=printed.append)
+
+    async def scenario():
+        task = asyncio.create_task(collector.run(duration=0))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        return await task
+
+    stats = asyncio.run(scenario())
+    assert stats.interrupted is True
+    assert stats.ended_at is not None
+    assert stats.reconcile_runs == 2  # startup + final
+    assert stats.native_catch_up_calls == 2
+    assert db.live_state[111] is not None
+    assert any("shutdown requested" in line for line in printed)
+
+
+def test_live_uses_raw_text_when_available():
+    db = FakeLiveDB()
+    msg = make_msg(77, UNICODE_TEXT, date=NOW)
+    msg.raw_text = "original raw Telegram text"
+    process_new_message(db, 111, msg, settings=make_settings(), now=NOW)
+    assert db.messages[(111, 77)]["text"] == "original raw Telegram text"
+
+
+def test_private_chat_with_same_numeric_id_as_allowed_channel_is_ignored():
+    db = FakeLiveDB()
+    entity = SimpleNamespace(id=111, username="allowed", title="Allowed")
+    collector = LiveCollector(None, db, make_settings(), {111: entity}, print_fn=lambda _: None)
+    asyncio.run(collector.on_new_message(_event(111, message=make_msg(1, "private"))))
+    assert db.messages == {}
+    assert collector.stats.ignored_events == 1

@@ -32,6 +32,21 @@ class ExtractedSignal:
     leverage: str | None
     confidence: float
     warnings: tuple[str, ...]
+    # Instrument identity. None means the source did not state it explicitly.
+    base_asset: str | None = None
+    quote_asset: str | None = None
+    market_type: str | None = None  # SPOT / FUTURES / PERPETUAL
+    asset_class: str | None = None  # CRYPTO / FOREX / METAL / COMMODITY
+    exchange: str | None = None
+
+    @property
+    def instrument_key(self) -> str:
+        """Deterministic key used for dedupe and later market-data mapping."""
+        base = (self.base_asset or self.symbol).upper()
+        quote = self.quote_asset or "?"
+        market = self.market_type or "UNKNOWN"
+        asset_class = self.asset_class or "UNKNOWN"
+        return f"{asset_class}:{base}/{quote}:{market}"
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -39,6 +54,7 @@ class ExtractedSignal:
         data["extra_stops"] = list(self.extra_stops)
         data["targets"] = [asdict(t) for t in self.targets]
         data["warnings"] = list(self.warnings)
+        data["instrument_key"] = self.instrument_key
         return data
 
 

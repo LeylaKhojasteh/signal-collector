@@ -195,3 +195,7 @@ __pycache__/
 *.pyc
 # Local Telegram sessions directory
 sessions/
+# Local operational logs and parser regression baselines
+logs/
+# Local database backups (prefer storing backups outside the repository)
+backups/

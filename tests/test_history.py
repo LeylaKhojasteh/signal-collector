@@ -79,7 +79,8 @@ class FakeDB:
 
 class FakeHistoryClient:
     def __init__(self, messages, *, channel_id=111, username="testchan", title="Test Channel",
-                 entity_error=None, fail_after=None, fail_exc=None, ignore_offset=False):
+                 entity_error=None, fail_after=None, fail_exc=None, ignore_offset=False,
+                 fail_once=False, entity_override=None):
         self.messages = list(messages)
         self.channel_id = channel_id
         self.username = username
@@ -88,12 +89,17 @@ class FakeHistoryClient:
         self.fail_after = fail_after
         self.fail_exc = fail_exc
         self.ignore_offset = ignore_offset
+        self.fail_once = fail_once
+        self.entity_override = entity_override
+        self._failed = False
         self.last_offset_id = None
         self.last_limit = None
 
     async def get_entity(self, source):
         if self.entity_error is not None:
             raise self.entity_error
+        if self.entity_override is not None:
+            return self.entity_override
         return SimpleNamespace(id=self.channel_id, username=self.username, title=self.title)
 
     def iter_messages(self, entity, limit=None, offset_id=0):
@@ -107,7 +113,12 @@ class FakeHistoryClient:
         for msg in items:
             if limit is not None and yielded >= limit:
                 return
-            if self.fail_after is not None and yielded >= self.fail_after:
+            if (
+                self.fail_after is not None
+                and yielded >= self.fail_after
+                and (not self.fail_once or not self._failed)
+            ):
+                self._failed = True
                 raise self.fail_exc
             yielded += 1
             yield msg
@@ -119,7 +130,7 @@ def test_collect_history_stores_all_fields_and_commits():
     settings = make_settings(collect_batch_size=2)
     res = asyncio.run(collect_history(FakeHistoryClient(msgs), db, "@testchan", limit=10, settings=settings))
     assert isinstance(res, CollectResult)
-    assert res.status == "ok" and res.error is None
+    assert res.status == "complete" and res.complete is True and res.error is None
     assert (res.fetched, res.inserted, res.skipped_existing, res.total_in_db) == (5, 5, 0, 5)
     assert (res.oldest_stored_id, res.newest_stored_id) == (1, 5)
     assert res.channel_id == 111 and res.title == "Test Channel"
@@ -128,7 +139,7 @@ def test_collect_history_stores_all_fields_and_commits():
     assert row.text == "hello" and row.published_at == msgs[0].date and row.edited_at == T0
     assert row.received_at is not None and row.received_at.tzinfo is not None
     assert db.messages[(111, 4)].text is None  # empty text stored as NULL
-    assert db.states[111]["status"] == "ok"
+    assert db.states[111]["status"] == "complete"
     assert db.states[111]["oldest_collected_id"] == 1
     assert db.states[111]["total_collected"] == 5
     assert db.commits >= 4  # source upsert + 2 batch commits + final commit
@@ -150,7 +161,7 @@ def test_collect_history_resumes_from_oldest_and_skips_duplicates():
     assert res.fetched == 4 and res.inserted == 3 and res.skipped_existing == 1
     assert res.total_in_db == 5
     assert res.oldest_stored_id == 1 and res.newest_stored_id == 5
-    assert db.states[111]["status"] == "ok"
+    assert db.states[111]["status"] == "complete"
 
 
 def test_collect_history_continues_after_connection_drop():
@@ -171,7 +182,7 @@ def test_collect_history_continues_after_connection_drop():
     resumed_client = FakeHistoryClient([m for m in msgs if m.id < 5])
     second = asyncio.run(collect_history(resumed_client, db, "@testchan", limit=10, settings=settings))
     assert resumed_client.last_offset_id == 5
-    assert second.status == "ok"
+    assert second.status == "complete"
     assert second.resumed_from_id == 5
     assert second.inserted == 4
     assert second.total_in_db == 6
@@ -179,13 +190,25 @@ def test_collect_history_continues_after_connection_drop():
     assert len(db.messages) == 6
 
 
-def test_collect_history_floodwait_reported():
-    client = FakeHistoryClient([make_msg(3)], fail_after=0, fail_exc=errors.FloodWaitError(request=None, capture=7))
+def test_collect_history_waits_on_floodwait_and_resumes(monkeypatch):
+    import src.collectors.history as history_module
+
+    slept = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(history_module.asyncio, "sleep", fake_sleep)
+    client = FakeHistoryClient(
+        [make_msg(3), make_msg(2), make_msg(1)], fail_after=0,
+        fail_exc=errors.FloodWaitError(request=None, capture=7), fail_once=True,
+    )
     db = FakeDB()
     res = asyncio.run(collect_history(client, db, "@testchan", limit=10, settings=make_settings()))
-    assert res.status == "error"
-    assert "FloodWaitError" in (res.error or "") and "7" in (res.error or "")
-    assert db.rollbacks >= 1
+    assert res.status == "complete"
+    assert slept == [8.0]
+    assert sorted(mid for (_cid, mid) in db.messages) == [1, 2, 3]
+    assert db.states[111]["status"] == "complete"
 
 
 def test_collect_history_entity_error():
@@ -197,30 +220,59 @@ def test_collect_history_entity_error():
     assert db.sources == {}
 
 
-def test_collect_history_respects_limit():
+def test_collect_history_respects_limit_and_marks_partial():
     msgs = [make_msg(i) for i in range(10, 0, -1)]
     db = FakeDB()
     client = FakeHistoryClient(msgs)
     res = asyncio.run(collect_history(client, db, "@testchan", limit=3, settings=make_settings(collect_batch_size=10)))
     assert client.last_limit == 3
     assert res.fetched == 3 and res.inserted == 3
+    assert res.status == "partial" and res.complete is False
     assert sorted(mid for (_cid, mid) in db.messages) == [8, 9, 10]
     assert res.oldest_stored_id == 8 and res.newest_stored_id == 10
+    assert db.states[111]["status"] == "partial"
 
 
-def test_collect_history_skips_forwarded_and_advances_checkpoint():
+def test_collect_history_full_ignores_limit_and_marks_complete():
+    msgs = [make_msg(i) for i in range(5, 0, -1)]
+    db = FakeDB()
+    client = FakeHistoryClient(msgs)
+    res = asyncio.run(collect_history(client, db, "@testchan", limit=2, full=True,
+                                      settings=make_settings(collect_batch_size=2)))
+    assert client.last_limit is None
+    assert res.status == "complete" and res.complete is True
+    assert res.inserted == 5 and len(db.messages) == 5
+    assert db.states[111]["status"] == "complete"
+
+
+def test_collect_history_already_complete_skips_network():
+    db = FakeDB()
+    db.messages.update({(111, 1): SimpleNamespace(message_id=1), (111, 2): SimpleNamespace(message_id=2)})
+    db.states[111] = dict(oldest_collected_id=1, newest_collected_id=2, total_collected=2,
+                          last_synced_at=None, status="complete", last_error=None)
+    client = FakeHistoryClient([make_msg(1), make_msg(2)], fail_after=0,
+                               fail_exc=AssertionError("should not fetch"))
+    res = asyncio.run(collect_history(client, db, "@testchan", limit=10, settings=make_settings()))
+    assert res.status == "already_complete" and res.complete is True
+    assert res.fetched == 0 and res.total_in_db == 2
+    assert client.last_limit is None
+
+
+def test_collect_history_preserves_forwarded_raw_and_advances_checkpoint():
     msgs = [make_msg(4, "forwarded signal", fwd_from=object()), make_msg(3, "original"),
             make_msg(2, "another forwarded", fwd_from=object())]
     db = FakeDB()
     res = asyncio.run(collect_history(FakeHistoryClient(msgs), db, "@testchan", limit=10,
                                       settings=make_settings()))
-    assert res.status == "ok"
-    assert (res.fetched, res.inserted, res.skipped_forwarded, res.skipped_existing) == (3, 1, 2, 0)
-    assert sorted(mid for (_cid, mid) in db.messages) == [3]
-    assert res.oldest_stored_id == 3 and res.newest_stored_id == 3
+    assert res.status == "complete"
+    assert (res.fetched, res.inserted, res.skipped_forwarded, res.skipped_existing) == (3, 3, 2, 0)
+    assert sorted(mid for (_cid, mid) in db.messages) == [2, 3, 4]
+    assert db.messages[(111, 4)].is_forwarded is True
+    assert db.messages[(111, 3)].is_forwarded is False
+    assert res.oldest_stored_id == 2 and res.newest_stored_id == 4
     assert db.states[111]["oldest_collected_id"] == 2
     assert db.states[111]["newest_collected_id"] == 4
-    assert db.states[111]["total_collected"] == 1
+    assert db.states[111]["total_collected"] == 3
 
 
 def test_collect_history_skips_posts_after_live_monitoring_started():
@@ -231,10 +283,28 @@ def test_collect_history_skips_posts_after_live_monitoring_started():
     db.live_states[111] = live_started_at
     res = asyncio.run(collect_history(FakeHistoryClient(msgs), db, "@testchan", limit=10,
                                       settings=make_settings()))
-    assert res.status == "ok"
+    assert res.status == "complete"
     assert (res.fetched, res.inserted, res.skipped_live, res.skipped_existing) == (3, 1, 2, 0)
     assert sorted(mid for (_cid, mid) in db.messages) == [3]
     assert res.oldest_stored_id == 3 and res.newest_stored_id == 3
     assert db.states[111]["total_collected"] == 1
     assert db.states[111]["oldest_collected_id"] == 1
     assert db.states[111]["newest_collected_id"] == 3
+
+
+def test_collect_history_rejects_non_channel_entity():
+    db = FakeDB()
+    client = FakeHistoryClient([make_msg(1)], entity_override=SimpleNamespace(id=111, first_name="User"))
+    res = asyncio.run(collect_history(client, db, "@someone", limit=10, settings=make_settings()))
+    assert res.status == "error" and "not a channel" in (res.error or "")
+    assert db.messages == {}
+
+
+def test_collect_history_prefers_raw_text():
+    msg = make_msg(3, "formatted text")
+    msg.raw_text = "original Unicode متن"
+    db = FakeDB()
+    res = asyncio.run(collect_history(FakeHistoryClient([msg]), db, "@testchan", limit=10,
+                                      settings=make_settings()))
+    assert res.status == "complete"
+    assert db.messages[(111, 3)].text == "original Unicode متن"

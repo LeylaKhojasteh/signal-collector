@@ -13,11 +13,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
-from telethon import errors, events, utils
+from telethon import errors, events
 from telethon.tl.functions.channels import GetParticipantRequest
 from telethon.tl.types import InputPeerSelf
 
-from src.collectors.telegram import describe_error, is_forwarded_message
+from src.collectors.telegram import (
+    describe_error,
+    event_channel_id,
+    is_channel_entity,
+    is_forwarded_message,
+    message_text,
+)
 from src.config import Settings
 from src.database.postgres import MessageRow
 from src.extraction.dedupe import refresh_signal_duplicates
@@ -48,9 +54,12 @@ class LiveStats:
     reconcile_edits: int = 0
     reconcile_duplicates: int = 0
     reconcile_errors: int = 0
+    reconcile_truncated: int = 0
     reconcile_phase_recovered: dict[str, int] = field(default_factory=dict)
     missed_recovered: int = 0
     missed_deleted: int = 0
+    routed_history: int = 0
+    interrupted: bool = False
     # --- connection / native catch_up ---
     native_catch_up_calls: int = 0
     reconnects: int = 0
@@ -110,26 +119,58 @@ class ApiRequestCounter:
 
 
 def _message_text(msg: Any) -> str | None:
-    text = getattr(msg, "text", None)
-    if isinstance(text, str) and text != "":
-        return text
-    return None
+    return message_text(msg)
 
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def event_channel_id(event: Any) -> int | None:
-    """Resolve the positive channel id from a Telethon event's marked chat_id."""
-    chat_id = getattr(event, "chat_id", None)
-    if chat_id is None:
+def _live_started_at(db: Any, channel_id: int) -> datetime | None:
+    getter = getattr(db, "get_live_state", None)
+    if getter is None:
         return None
+    state = getter(channel_id)
+    return getattr(state, "live_started_at", None) if state is not None else None
+
+
+UPDATE_IDLE_STABLE_SECONDS = 0.25
+UPDATE_POLL_SECONDS = 0.05
+
+
+def _updates_idle(client: Any) -> bool:
+    """Best-effort check that Telethon's update loop has nothing left to do."""
+    queue = getattr(client, "_updates_queue", None)
+    box = getattr(client, "_message_box", None)
+    if queue is None or box is None:
+        return True
     try:
-        real_id, _peer = utils.resolve_id(int(chat_id))
-        return int(real_id)
+        if not queue.empty():
+            return False
     except Exception:  # noqa: BLE001
-        return None
+        return True
+    if getattr(box, "getting_diff_for", None):
+        return False
+    pending = getattr(client, "_event_handler_tasks", None)
+    if pending:
+        return False
+    return True
+
+
+async def _wait_for_updates_idle(client: Any, timeout: float) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.1, float(timeout))
+    stable_since: float | None = None
+    while loop.time() < deadline:
+        if _updates_idle(client):
+            if stable_since is None:
+                stable_since = loop.time()
+            if loop.time() - stable_since >= UPDATE_IDLE_STABLE_SECONDS:
+                return True
+        else:
+            stable_since = None
+        await asyncio.sleep(UPDATE_POLL_SECONDS)
+    return False
 
 
 def _touch_live_state(
@@ -206,21 +247,42 @@ def process_new_message(
     """Preserve the first observed new-message event; return whether inserted."""
     now = now or _utcnow()
     mid = int(msg.id)
-    if is_forwarded_message(msg):
-        if stats is not None:
-            stats.forwarded_skipped += 1
-        if advance_checkpoint:
-            _touch_live_state(db, channel_id, checkpoint_id=mid, event_at=None, now=now)
-            db.commit()
-        return False
+    forwarded = is_forwarded_message(msg)
+    published = getattr(msg, "date", None)
     row = MessageRow(
         channel_id=channel_id,
         message_id=mid,
         text=_message_text(msg),
-        published_at=getattr(msg, "date", None),
+        published_at=published,
         received_at=now,
         edited_at=getattr(msg, "edit_date", None),
+        is_forwarded=forwarded,
+        origin="live_event",
     )
+    live_started_at = _live_started_at(db, channel_id)
+    if published is not None and live_started_at is not None and published < live_started_at:
+        # Replayed/late old message belongs to HISTORY, never to LIVE signals.
+        existing_live = db.get_live_message(channel_id, mid)
+        if existing_live is not None:
+            if (existing_live.get("text") != row.text
+                    or existing_live.get("edited_at") != row.edited_at
+                    or existing_live.get("published_at") != row.published_at):
+                db.record_history_difference(
+                    channel_id, mid, live_text=existing_live.get("text"),
+                    history_text=row.text, observed_at=now,
+                    live_published_at=existing_live.get("published_at"),
+                    history_published_at=row.published_at,
+                    live_edited_at=existing_live.get("edited_at"),
+                    history_edited_at=row.edited_at,
+                )
+        else:
+            db.insert_history_messages([row], origin="late_event")
+        if stats is not None:
+            stats.routed_history += 1
+        checkpoint = mid if advance_checkpoint else None
+        _touch_live_state(db, channel_id, checkpoint_id=checkpoint, event_at=None, now=now)
+        db.commit()
+        return False
     checkpoint = mid if advance_checkpoint else None
     inserted = db.insert_live_message(row)
     if not inserted:
@@ -239,17 +301,20 @@ def process_new_message(
                                      history_published_at=historical.get("published_at"),
                                      live_edited_at=row.edited_at,
                                      history_edited_at=historical.get("edited_at"))
-    store_live_signal(db, channel_id, mid, row.text, row.published_at)
+    if not forwarded:
+        store_live_signal(db, channel_id, mid, row.text, row.published_at, available_at=now)
     _touch_live_state(db, channel_id, checkpoint_id=checkpoint, event_at=now, now=now, add_events=1)
     db.commit()
-    if stats is not None and reason == "new":
-        stats.new_messages += 1
-        pub = getattr(msg, "date", None)
-        if pub is not None:
-            try:
-                stats.add_latency((now - pub).total_seconds())
-            except TypeError:
-                pass
+    if stats is not None:
+        if forwarded:
+            stats.forwarded_skipped += 1
+        elif reason == "new":
+            stats.new_messages += 1
+            if published is not None:
+                try:
+                    stats.add_latency((now - published).total_seconds())
+                except TypeError:
+                    pass
     return True
 
 
@@ -264,7 +329,7 @@ def process_edited_message(
     reason: str = "edit",
     advance_checkpoint: bool = False,
 ) -> None:
-    """Record an edit without changing the first live observation."""
+    """Record a live edit without changing the first live observation."""
     now = now or _utcnow()
     mid = int(msg.id)
     if is_forwarded_message(msg):
@@ -274,11 +339,34 @@ def process_edited_message(
     text = _message_text(msg)
     edited_at = getattr(msg, "edit_date", None) or now
     checkpoint = mid if advance_checkpoint else None
+    existing = db.get_live_message(channel_id, mid)
+    live_started_at = _live_started_at(db, channel_id)
+    published = getattr(msg, "date", None)
+    if existing is None and live_started_at is not None and published is not None and published < live_started_at:
+        # An old historical message was edited. Update only the history snapshot;
+        # never create a fresh live observation or live signal.
+        updater = getattr(db, "update_history_message", None)
+        updated = False
+        if updater is not None:
+            updated = bool(updater(channel_id, mid, text=text, edited_at=edited_at))
+        if not updated:
+            db.insert_history_messages([MessageRow(
+                channel_id=channel_id, message_id=mid, text=text,
+                published_at=published_at, received_at=now, edited_at=edited_at,
+                origin="live_edit_old",
+            )], origin="live_edit_old")
+        if stats is not None:
+            stats.routed_history += 1
+        if advance_checkpoint:
+            _touch_live_state(db, channel_id, checkpoint_id=checkpoint, event_at=None, now=now)
+            db.commit()
+        return
     db.add_live_event(channel_id, mid, kind="edit", text=text,
-                      published_at=getattr(msg, "date", None), edited_at=edited_at,
-                      recorded_at=now)
-    store_live_signal(db, channel_id, mid, text, getattr(msg, "date", None))
-
+                      published_at=published, edited_at=edited_at, recorded_at=now)
+    if existing is not None:
+        # Only parse edits for messages already observed live; this prevents
+        # out-of-order edits from creating orphan live signals.
+        store_live_signal(db, channel_id, mid, text, published, available_at=now)
     _touch_live_state(db, channel_id, checkpoint_id=checkpoint, event_at=now, now=now, add_events=1)
     db.commit()
     if stats is not None:
@@ -346,6 +434,8 @@ async def reconcile_source(
             scanned: list[Any] = [m async for m in client.iter_messages(entity, limit=cap)]
             scanned.sort(key=lambda m: int(m.id))
             pages_iter: list[list[Any]] = [scanned] if scanned else []
+            if len(scanned) >= cap:
+                counts["truncated"] = True
         else:
             pages_iter = None  # type: ignore[assignment]
 
@@ -353,28 +443,25 @@ async def reconcile_source(
             nonlocal current
             mid = int(msg.id)
             seen_ids.add(mid)
-            if is_forwarded_message(msg):
-                counts["skipped"] += 1
+            forwarded = is_forwarded_message(msg)
+            if forwarded:
                 counts["forwarded"] += 1
                 if stats is not None:
                     stats.forwarded_skipped += 1
-                _touch_live_state(db, channel_id, checkpoint_id=mid, event_at=None, now=now)
-                db.commit()
-                counts["last_id"] = mid if counts["last_id"] is None else max(int(counts["last_id"]), mid)
-                counts["processed"] += 1
-                if current is None or mid > current:
-                    current = mid
-                return
             published = getattr(msg, "date", None)
             existing = db.get_live_message(channel_id, mid)
-            row = MessageRow(channel_id=channel_id, message_id=mid, text=_message_text(msg),
-                             published_at=published, received_at=now,
-                             edited_at=getattr(msg, "edit_date", None))
+            row = MessageRow(
+                channel_id=channel_id, message_id=mid, text=_message_text(msg),
+                published_at=published, received_at=now,
+                edited_at=getattr(msg, "edit_date", None),
+                is_forwarded=forwarded, origin="reconcile",
+            )
             if live_started_at is not None and published is not None and published >= live_started_at:
                 # Published while monitoring: recovered messages belong to the live dataset.
                 if existing is None:
                     db.insert_live_message(row)
-                    store_live_signal(db, channel_id, mid, row.text, published)
+                    if not forwarded:
+                        store_live_signal(db, channel_id, mid, row.text, published, available_at=now)
                     counts["live_new"] += 1
                     if (session_window is not None and stats is not None
                             and session_window[0] <= published <= session_window[1]):
@@ -385,7 +472,8 @@ async def reconcile_source(
                     db.add_live_event(channel_id, mid, kind="edit", text=row.text,
                                       published_at=row.published_at,
                                       edited_at=row.edited_at or now, recorded_at=now)
-                    store_live_signal(db, channel_id, mid, row.text, row.published_at)
+                    if not forwarded:
+                        store_live_signal(db, channel_id, mid, row.text, row.published_at, available_at=now)
                     counts["edits"] += 1
                 else:
                     counts["skipped"] += 1
@@ -446,10 +534,17 @@ async def reconcile_source(
                     db.add_live_event(channel_id, mid, kind="delete", text=None,
                                       published_at=None, edited_at=None, recorded_at=now)
                 counts["deleted"] = len(missing)
-        _touch_live_state(
-            db, channel_id, checkpoint_id=counts["last_id"], event_at=None,
-            now=_utcnow(), add_events=0, caught_up=True,
-        )
+        if counts["truncated"]:
+            _touch_live_state(
+                db, channel_id, checkpoint_id=counts["last_id"], event_at=None,
+                now=_utcnow(), add_events=0, caught_up=False, status="truncated",
+                last_error="reconciliation_truncated",
+            )
+        else:
+            _touch_live_state(
+                db, channel_id, checkpoint_id=counts["last_id"], event_at=None,
+                now=_utcnow(), add_events=0, caught_up=True, status="ok", last_error=None,
+            )
         db.commit()
     except Exception:
         db.rollback()
@@ -537,15 +632,14 @@ class LiveCollector:
             return
         now = _utcnow()
         msg = event.message
-        if is_forwarded_message(msg):
-            self.stats.forwarded_skipped += 1
-            self.print_fn(f"[event] FORWARD {self._label(channel_id)} msg={msg.id} skipped")
-            return
         try:
             inserted = process_new_message(
                 self.db, channel_id, msg, settings=self.settings, stats=self.stats, now=now,
                 reason="new", advance_checkpoint=False,
             )
+            if inserted and is_forwarded_message(msg):
+                self.print_fn(f"[event] FORWARD {self._label(channel_id)} msg={msg.id} stored raw")
+                return
             if inserted:
                 pub = getattr(msg, "date", None)
                 latency = f"{(now - pub).total_seconds():.2f}s" if pub is not None else "-"
@@ -605,13 +699,26 @@ class LiveCollector:
             self.print_fn(f"[member] {label}: {status}")
 
     async def native_catch_up(self) -> None:
-        """Ask Telethon to fetch missed updates natively (updates.getDifference)."""
+        """Ask Telethon to fetch missed updates and wait for dispatch to finish.
+
+        Telethon 1.46 ``catch_up()`` only enqueues UpdatesTooLong; the update loop
+        fetches the difference and runs handlers asynchronously afterwards.
+        """
         catch_up_fn = getattr(self.client, "catch_up", None)
         if catch_up_fn is None:
             return
         try:
             await catch_up_fn()
             self.stats.native_catch_up_calls += 1
+            if (getattr(self.client, "_updates_queue", None) is not None
+                    and getattr(self.client, "_message_box", None) is not None):
+                timeout = float(getattr(self.settings, "live_catch_up_wait_seconds", 15.0))
+                idle = await _wait_for_updates_idle(self.client, timeout)
+                if not idle:
+                    self.stats.errors.append("native catch_up: timed out waiting for updates")
+                err = getattr(self.client, "_updates_error", None)
+                if err is not None:
+                    self.stats.errors.append(f"native catch_up: {describe_error(err)}")
         except Exception as exc:  # noqa: BLE001
             self.stats.errors.append(f"native catch_up: {describe_error(exc)}")
 
@@ -639,6 +746,11 @@ class LiveCollector:
                 self.stats.reconcile_edits += counts["edits"]
                 self.stats.reconcile_duplicates += counts["skipped"]
                 self.stats.missed_deleted += counts["deleted"]
+                if counts["truncated"]:
+                    self.stats.reconcile_truncated += 1
+                    self.stats.errors.append(
+                        f"reconcile({phase}) {label}: truncated; checkpoint is not complete"
+                    )
                 self.stats.reconcile_phase_recovered[phase] = (
                     self.stats.reconcile_phase_recovered.get(phase, 0) + counts["new"]
                 )
@@ -658,80 +770,91 @@ class LiveCollector:
         self.register_handlers()
         for channel_id in self.entities:
             self.db.ensure_live_started(channel_id, self.stats.started_at)
-        await self.check_memberships()
-        await self.native_catch_up()
-        await self.reconcile_all("startup")
+        try:
+            await self.check_memberships()
+            await self.native_catch_up()
+            await self.reconcile_all("startup")
 
-        deadline = (time.monotonic() + duration) if duration and duration > 0 else None
-        last_periodic = time.monotonic()
-        while True:
-            if deadline is not None and time.monotonic() >= deadline:
-                break
-            remaining = (deadline - time.monotonic()) if deadline is not None else TICK_SECONDS
-            wait = max(0.05, min(TICK_SECONDS, remaining if remaining is not None else TICK_SECONDS))
-            try:
-                await asyncio.wait_for(self._reconnected.wait(), timeout=wait)
-            except asyncio.TimeoutError:
-                pass
-            else:
-                self._reconnected.clear()
-                self.stats.reconnects += 1
-                self.print_fn("[live] native reconnect finished; native catch_up + reconcile...")
-                await self.native_catch_up()
-                await self.reconcile_all("reconnect")
-                last_periodic = time.monotonic()
-
-            if not self.client.is_connected():
-                self.stats.disconnected_events += 1
-                self.print_fn("[live] connection not active; trying to reconnect...")
-                reconnected = False
-                next_attempt = time.monotonic()
-                while deadline is None or time.monotonic() < deadline:
-                    if self.client.is_connected():
-                        reconnected = True
-                        break
-                    if time.monotonic() >= next_attempt:
-                        delay = RECONNECT_RETRY_SECONDS
-                        try:
-                            await self.client.connect()
-                        except Exception as exc:  # noqa: BLE001 - retry until deadline
-                            self.stats.errors.append(f"reconnect: {describe_error(exc)}")
-                            self.print_fn(f"[error] reconnect failed: {describe_error(exc)}")
-                            if isinstance(exc, errors.FloodWaitError):
-                                delay = max(delay, float(getattr(exc, "seconds", 0) or 0))
-                        next_attempt = time.monotonic() + delay
-                        if self.client.is_connected():
-                            reconnected = True
-                            break
-                    wait_for = min(1.0, max(0.05, next_attempt - time.monotonic()))
-                    try:
-                        await asyncio.wait_for(self._reconnected.wait(), timeout=wait_for)
-                    except asyncio.TimeoutError:
-                        pass
-                    else:
-                        self._reconnected.clear()
-                        if self.client.is_connected():
-                            reconnected = True
-                            break
-                if reconnected:
+            deadline = (time.monotonic() + duration) if duration and duration > 0 else None
+            last_periodic = time.monotonic()
+            while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                remaining = (deadline - time.monotonic()) if deadline is not None else TICK_SECONDS
+                wait = max(0.05, min(TICK_SECONDS, remaining if remaining is not None else TICK_SECONDS))
+                try:
+                    await asyncio.wait_for(self._reconnected.wait(), timeout=wait)
+                except asyncio.TimeoutError:
+                    pass
+                else:
+                    self._reconnected.clear()
                     self.stats.reconnects += 1
-                    self.print_fn("[live] connection restored; native catch_up + reconcile...")
+                    self.print_fn("[live] native reconnect finished; native catch_up + reconcile...")
                     await self.native_catch_up()
                     await self.reconcile_all("reconnect")
                     last_periodic = time.monotonic()
 
-            interval = self.settings.live_catch_up_interval
-            if interval > 0 and (time.monotonic() - last_periodic) >= interval:
-                self.print_fn("[live] periodic reconcile...")
-                await self.reconcile_all("periodic")
-                last_periodic = time.monotonic()
+                if not self.client.is_connected():
+                    self.stats.disconnected_events += 1
+                    self.print_fn("[live] connection not active; trying to reconnect...")
+                    reconnected = False
+                    next_attempt = time.monotonic()
+                    while deadline is None or time.monotonic() < deadline:
+                        if self.client.is_connected():
+                            reconnected = True
+                            break
+                        if time.monotonic() >= next_attempt:
+                            delay = RECONNECT_RETRY_SECONDS
+                            try:
+                                await self.client.connect()
+                            except Exception as exc:  # noqa: BLE001 - retry until deadline
+                                self.stats.errors.append(f"reconnect: {describe_error(exc)}")
+                                self.print_fn(f"[error] reconnect failed: {describe_error(exc)}")
+                                if isinstance(exc, errors.FloodWaitError):
+                                    delay = max(delay, float(getattr(exc, "seconds", 0) or 0))
+                            next_attempt = time.monotonic() + delay
+                            if self.client.is_connected():
+                                reconnected = True
+                                break
+                        wait_for = min(1.0, max(0.05, next_attempt - time.monotonic()))
+                        try:
+                            await asyncio.wait_for(self._reconnected.wait(), timeout=wait_for)
+                        except asyncio.TimeoutError:
+                            pass
+                        else:
+                            self._reconnected.clear()
+                            if self.client.is_connected():
+                                reconnected = True
+                                break
+                    if reconnected:
+                        self.stats.reconnects += 1
+                        self.print_fn("[live] connection restored; native catch_up + reconcile...")
+                        await self.native_catch_up()
+                        await self.reconcile_all("reconnect")
+                        last_periodic = time.monotonic()
 
-        self.stats.ended_at = _utcnow()
-        await self.native_catch_up()
-        await self.reconcile_all("final")
-        self.stats.ended_at = _utcnow()
-        self.stats.api_requests_total = self.api.count
-        self.stats.api_requests_by_type = dict(self.api.by_type)
+                interval = self.settings.live_catch_up_interval
+                if interval > 0 and (time.monotonic() - last_periodic) >= interval:
+                    self.print_fn("[live] periodic reconcile...")
+                    await self.reconcile_all("periodic")
+                    last_periodic = time.monotonic()
+        except asyncio.CancelledError:
+            self.stats.interrupted = True
+            self.print_fn("[live] shutdown requested; final catch_up + reconcile...")
+        finally:
+            # Graceful shutdown: drain native updates and reconcile from the last
+            # committed checkpoint. Per-event commits already preserved progress.
+            self.stats.ended_at = _utcnow()
+            try:
+                await self.native_catch_up()
+                await self.reconcile_all("final")
+            except asyncio.CancelledError:
+                self.stats.interrupted = True
+            except Exception as exc:  # noqa: BLE001
+                self.stats.errors.append(f"final shutdown: {describe_error(exc)}")
+            self.stats.ended_at = _utcnow()
+            self.stats.api_requests_total = self.api.count
+            self.stats.api_requests_by_type = dict(self.api.by_type)
         return self.stats
 
 
@@ -754,6 +877,9 @@ async def run_live_listen(
             entity = await client.get_entity(source)
         except Exception as exc:  # noqa: BLE001
             resolve_errors.append(f"resolve {source}: {describe_error(exc)}")
+            continue
+        if not is_channel_entity(entity):
+            resolve_errors.append(f"resolve {source}: not a channel")
             continue
         channel_id = int(entity.id)
         entities[channel_id] = entity

@@ -1,6 +1,8 @@
 # Current channels
 
-The 33 channels currently joined and muted (as of 2026-12-28). Of the first 18
+This file is the single authoritative active-source list used by the collectors
+(`collect-history`, `listen`, `probe-history`). The 33 channels below are
+currently joined and muted (as of 2026-12-28). Of the first 18
 reviewed, 17 remain joined (`@viachart_app` was removed at the owner's request
 on 2026-12-28; earlier removals from this group were `crypto_proof_1` and
 `Cryptogrowth07`). Of the 26 joined on the evening of 27 December and reviewed

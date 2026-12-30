@@ -36,11 +36,19 @@ def test_schema_has_current_tables_and_unique_constraint():
     for legacy_table in ("messages", "message_versions", "sync_state", "live_state"):
         assert f"CREATE TABLE IF NOT EXISTS {legacy_table} " not in schema
     for column in ("channel_id", "message_id", "text", "published_at", "received_at",
-                   "edited_at", "deleted_at", "origin", "last_error", "live_started_at"):
+                   "edited_at", "deleted_at", "origin", "last_error", "live_started_at",
+                   "is_forwarded", "parse_status", "parse_reasons", "parser_version"):
+        assert column in schema
+    for column in ("base_asset", "quote_asset", "market_type", "asset_class", "exchange",
+                   "instrument_key", "signal_available_at", "signal_origin",
+                   "reparsed_signal", "reparsed_status", "reparsed_reasons"):
         assert column in schema
     assert "UNIQUE (channel_id, message_id)" in schema
     assert "ALTER TABLE live_messages ADD COLUMN IF NOT EXISTS deleted_at" in schema
     assert "ALTER TABLE recovery_state ADD COLUMN IF NOT EXISTS live_started_at" in schema
+    assert "CREATE OR REPLACE VIEW unique_live_signals" in schema
+    assert "s.deleted_at IS NULL" in schema
+    assert "s.reparsed_status = 'SIGNAL'" in schema
 
 
 def test_database_and_collect_settings():

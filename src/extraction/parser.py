@@ -695,9 +695,6 @@ def _validate(signal: ExtractedSignal) -> tuple[list[str], float]:
     if signal.entry_type == "MARKET" and not signal.entries:
         confidence -= 0.1
         warnings.append("market_entry_without_reference_price")
-    if not signal.targets:
-        confidence -= 0.2
-        warnings.append("missing_numeric_targets")
     if signal.targets and all(t.unit == "percent" for t in signal.targets):
         confidence -= 0.1
         warnings.append("percentage_targets_only")
@@ -724,8 +721,8 @@ def parse_signal(text: str) -> ParseResult:
     """Parse one message and return a structured signal or a clear non-signal result.
 
     A signal requires a symbol, a direction, an entry (price or explicit market
-    entry) and a numeric stop loss. Targets are kept when present, including
-    percentage targets and chart-only notes.
+    entry), a numeric stop loss and at least one numeric or percentage target.
+    Chart-only or missing targets are not stored as complete signals.
     """
     normalized = _normalize_currency_duals(normalize_text(text))
     if not normalized:
@@ -794,6 +791,11 @@ def parse_signal(text: str) -> ParseResult:
 
     if _is_managed_update(normalized):
         return ParseResult("NON_SIGNAL", None, ("update_post",))
+
+    if not targets:
+        body_type = _classify_body(normalized)
+        message_type = "INCOMPLETE" if body_type == "SIGNAL" else "NON_SIGNAL"
+        return ParseResult(message_type, None, ("targets",))
 
     assert symbol is not None and side is not None and entry is not None and stop is not None
     entry_type, entries, entry_note = entry

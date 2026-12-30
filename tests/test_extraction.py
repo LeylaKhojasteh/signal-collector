@@ -624,6 +624,22 @@ def test_numbers_accept_leading_dot_and_end_period_but_not_percent_allocation():
     assert overflow.signal.stop_loss == 1.0
 
 
+def test_chart_only_or_missing_targets_are_incomplete_not_signals():
+    chart_only = parse_signal(
+        "#BTC/USDT LONG\nEntry: 100\nSL: 90\nTake Profit: as marked on the chart"
+    )
+    assert chart_only.message_type in ("INCOMPLETE", "NON_SIGNAL") and chart_only.signal is None
+    assert "targets" in chart_only.reasons
+
+    pending = parse_signal("#ABC/USDT LONG\nEntry: 10\nSL: 9\nTP: tbd")
+    assert pending.message_type == "INCOMPLETE" and pending.signal is None
+    assert "targets" in pending.reasons
+
+    percent = parse_signal("#ABC/USDT LONG\nEntry: 100\nSL: 90\nTP: 20%")
+    assert percent.message_type == "SIGNAL" and percent.signal is not None
+    assert [(t.value, t.unit) for t in percent.signal.targets] == [(20.0, "percent")]
+
+
 def test_numbered_entry_values_on_next_line_are_kept():
     result = parse_signal(
         "#ABC/USDT LONG\nEntry 1:\n0.5\nEntry 2:\n0.4\nSL: 0.3\nTP: 0.7"

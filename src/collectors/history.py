@@ -27,6 +27,7 @@ class CollectResult:
     inserted: int = 0
     skipped_existing: int = 0
     skipped_forwarded: int = 0
+    skipped_live: int = 0
     resumed_from_id: int | None = None
     oldest_stored_id: int | None = None
     newest_stored_id: int | None = None
@@ -74,6 +75,12 @@ async def collect_history(
         db.upsert_source(channel_id, username=username, title=result.title)
         db.commit()
 
+        live_started_at: datetime | None = None
+        get_live_state = getattr(db, "get_live_state", None)
+        if get_live_state is not None:
+            live_state = get_live_state(channel_id)
+            live_started_at = getattr(live_state, "live_started_at", None)
+
         state = db.get_sync_state(channel_id)
         if state is not None:
             oldest = state.oldest_collected_id
@@ -117,12 +124,19 @@ async def collect_history(
                 oldest = mid if oldest is None else min(oldest, mid)
                 newest = mid if newest is None else max(newest, mid)
                 continue
+            published = getattr(msg, "date", None)
+            if live_started_at is not None and published is not None and published >= live_started_at:
+                # Monitoring has already started for this channel; newer posts belong to live.
+                result.skipped_live += 1
+                oldest = mid if oldest is None else min(oldest, mid)
+                newest = mid if newest is None else max(newest, mid)
+                continue
             batch.append(
                 MessageRow(
                     channel_id=channel_id,
                     message_id=mid,
                     text=_message_text(msg),
-                    published_at=getattr(msg, "date", None),
+                    published_at=published,
                     received_at=received,
                     edited_at=getattr(msg, "edit_date", None),
                 )
@@ -171,7 +185,9 @@ async def collect_history(
                     db.rollback()
                 except Exception:  # noqa: BLE001
                     pass
-    result.skipped_existing = max(0, result.fetched - result.inserted - result.skipped_forwarded)
+    result.skipped_existing = max(
+        0, result.fetched - result.inserted - result.skipped_forwarded - result.skipped_live
+    )
     result.oldest_stored_id = stored_oldest if stored_oldest is not None else oldest
     result.newest_stored_id = stored_newest if stored_newest is not None else newest
     result.total_in_db = total

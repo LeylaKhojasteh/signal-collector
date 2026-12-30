@@ -82,6 +82,9 @@ class Settings:
     database_url: str = field(default="", repr=False)
     collect_history_limit: int = 1000
     collect_batch_size: int = 100
+    history_archive_page_size: int = 100
+    history_archive_commit_size: int = 500
+    history_archive_request_delay_seconds: float = 1.0
     live_listen_seconds: int = 60
     live_catch_up_limit: int = 200
     live_catch_up_interval: float = 0.0
@@ -134,6 +137,11 @@ class Settings:
             database_url=(environ.get("DATABASE_URL") or "").strip(),
             collect_history_limit=_env_int(environ, "COLLECT_HISTORY_LIMIT", 1000),
             collect_batch_size=_env_int(environ, "COLLECT_BATCH_SIZE", 100),
+            history_archive_page_size=_env_int(environ, "HISTORY_ARCHIVE_PAGE_SIZE", 100),
+            history_archive_commit_size=_env_int(environ, "HISTORY_ARCHIVE_COMMIT_SIZE", 500),
+            history_archive_request_delay_seconds=_env_float(
+                environ, "HISTORY_ARCHIVE_REQUEST_DELAY", 1.0
+            ),
             live_listen_seconds=_env_int(environ, "LIVE_LISTEN_SECONDS", 60),
             live_catch_up_limit=_env_int(environ, "LIVE_CATCH_UP_LIMIT", 200),
             live_catch_up_interval=_env_float(environ, "LIVE_CATCH_UP_INTERVAL", 0.0),

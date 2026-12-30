@@ -148,7 +148,7 @@ Do not run two listeners on the same Telegram session at the same time.
 - `src/extraction/dedupe.py`: finds copies and marks duplicate signal rows
 - `tests/`: offline tests with fake Telegram and database objects
 
-## Current status (2026-12-28)
+## Current status (2026-12-29)
 
 - **Stage:** collecting and parsing signals works. History and a live run
   are done. Analysis tools, an API or a web panel are not built yet.
@@ -167,11 +167,11 @@ Do not run two listeners on the same Telegram session at the same time.
   promotional content, copied signals, or prices written with mixed scales or
   units. Details are in [channels.md](channels.md) and
   [channel_review.md](channel_review.md).
-- **Data:** 28,611 history messages and 7,772 history signals (6,786 unique),
-  including older rows from legacy sources. Parser version 7. The last live
-  run on 2026-12-28 covered all 34 channels joined at the time.
+- **Data:** 28,085 history messages and 7,580 history signals (6,611 unique),
+  including older rows from legacy sources. Parser version 8. The last live
+  run on 2026-12-28 covered all 33 active channels.
 - **Duplicates:** duplicate copies are marked automatically and shown only
-  once in the unique views; 986 history copies and 18 live copies were marked.
+  once in the unique views; 969 history copies and 33 live copies were marked.
   Raw rows are kept, and `live_signals` still keeps the first parsed version of
   a signal.
 

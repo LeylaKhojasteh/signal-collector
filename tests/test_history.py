@@ -29,6 +29,7 @@ class FakeDB:
         self.sources = {}
         self.messages = {}
         self.states = {}
+        self.live_states = {}
         self.commits = 0
         self.rollbacks = 0
 
@@ -40,6 +41,12 @@ class FakeDB:
 
     def upsert_source(self, channel_id, username=None, title=None):
         self.sources[channel_id] = {"username": username, "title": title}
+
+    def get_live_state(self, channel_id):
+        live_started_at = self.live_states.get(channel_id)
+        if live_started_at is None:
+            return None
+        return SimpleNamespace(live_started_at=live_started_at)
 
     def get_sync_state(self, channel_id):
         st = self.states.get(channel_id)
@@ -214,3 +221,20 @@ def test_collect_history_skips_forwarded_and_advances_checkpoint():
     assert db.states[111]["oldest_collected_id"] == 2
     assert db.states[111]["newest_collected_id"] == 4
     assert db.states[111]["total_collected"] == 1
+
+
+def test_collect_history_skips_posts_after_live_monitoring_started():
+    msgs = [make_msg(3, "history before monitoring"), make_msg(2, "at live start"),
+            make_msg(1, "after live start")]
+    db = FakeDB()
+    live_started_at = T0 - timedelta(hours=2)
+    db.live_states[111] = live_started_at
+    res = asyncio.run(collect_history(FakeHistoryClient(msgs), db, "@testchan", limit=10,
+                                      settings=make_settings()))
+    assert res.status == "ok"
+    assert (res.fetched, res.inserted, res.skipped_live, res.skipped_existing) == (3, 1, 2, 0)
+    assert sorted(mid for (_cid, mid) in db.messages) == [3]
+    assert res.oldest_stored_id == 3 and res.newest_stored_id == 3
+    assert db.states[111]["total_collected"] == 1
+    assert db.states[111]["oldest_collected_id"] == 1
+    assert db.states[111]["newest_collected_id"] == 3

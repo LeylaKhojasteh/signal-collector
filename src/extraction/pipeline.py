@@ -12,7 +12,7 @@ from typing import Any
 from .dedupe import refresh_signal_duplicates
 from .parser import parse_signal
 
-PARSER_VERSION = "7"
+PARSER_VERSION = "8"
 
 
 @dataclass(frozen=True)
@@ -109,6 +109,35 @@ def extract_live_signals(db: Any, *, channel_id: int | None = None) -> Extractio
     """Extract signals from stored live_messages into live_signals."""
     messages = db.list_unprocessed_live_messages(channel_id)
     return _extract(db, messages, "insert_live_signals")
+
+
+def extract_archive_signals(db: Any, *, channel_id: int | None = None) -> ExtractionStats:
+    """Extract signals from the separate history archive into archive.signals."""
+    messages = db.list_unprocessed_archive_messages(channel_id)
+    rows: list[dict[str, Any]] = []
+    incomplete = non_signal = 0
+    for msg in messages:
+        text = msg.get("text") or ""
+        result = parse_signal(text)
+        if result.message_type == "SIGNAL" and result.signal is not None:
+            rows.append(
+                _row_from_signal(
+                    int(msg["channel_id"]), int(msg["message_id"]), text,
+                    msg.get("published_at"), result.signal,
+                )
+            )
+        elif result.message_type == "INCOMPLETE":
+            incomplete += 1
+        else:
+            non_signal += 1
+    inserted = int(db.insert_archive_signals(rows)) if rows else 0
+    return ExtractionStats(
+        scanned=len(messages),
+        signals=len(rows),
+        incomplete=incomplete,
+        non_signal=non_signal,
+        inserted=inserted,
+    )
 
 
 def store_live_signal(

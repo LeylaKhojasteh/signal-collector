@@ -13,12 +13,23 @@ from typing import Any, Sequence
 
 from src.collectors import live as tg_live
 from src.collectors import telegram as tg
+from src.collectors.archive_history import (
+    ArchiveCollectResult,
+    active_sources_from_channels_md,
+    collect_archive_channel,
+)
 from src.collectors.history import CollectResult, collect_history
 from src.config import ConfigError, Settings
 from src.database import bootstrap as db_bootstrap
+from src.database.history_archive import HistoryArchive
 from src.database.postgres import Database
 from src.extraction.dedupe import DedupeStats, dedupe_signals
-from src.extraction.pipeline import ExtractionStats, extract_history_signals, extract_live_signals
+from src.extraction.pipeline import (
+    ExtractionStats,
+    extract_archive_signals,
+    extract_history_signals,
+    extract_live_signals,
+)
 
 
 def _fmt_dt(value: datetime | None) -> str:
@@ -71,6 +82,35 @@ def format_collect_result(result: CollectResult) -> str:
     if result.error:
         lines.append(f"  Error: {result.error}")
     return "\n".join(lines)
+
+
+def format_archive_result(result: ArchiveCollectResult) -> str:
+    """Summary of one full-history archive run (no message content)."""
+    total_txt = result.total_in_archive
+    if result.telegram_total is not None:
+        total_txt = f"{result.total_in_archive}/{result.telegram_total}"
+    lines = [
+        f"Source: {result.source} | Channel: {result.title or '-'} (id: {result.channel_id or '-'})",
+        f"  Status: {result.status} | fetched: {result.fetched}"
+        f" | stored: {result.stored} | pages: {result.pages_fetched}",
+        f"  Archive messages: {total_txt}"
+        f" | message id range: {result.oldest_id or '-'}..{result.newest_id or '-'}"
+        f" | resumed from: {result.resumed_from_id or '-'}",
+        f"  Duration: {result.duration_s}s",
+    ]
+    if result.error:
+        lines.append(f"  Error: {result.error}")
+    return "\n".join(lines)
+
+
+def format_archive_totals(totals: dict[str, Any]) -> str:
+    return (
+        f"Archive totals: messages={totals.get('archive_messages', 0)}"
+        f" | signals={totals.get('archive_signals', 0)}"
+        f" | complete channels={totals.get('archive_completed_channels', 0)}"
+        f"/{totals.get('archive_channels', 0)}"
+        f" | telegram total={totals.get('archive_telegram_total', 0)}"
+    )
 
 
 def format_db_totals(totals: dict[str, Any]) -> str:
@@ -171,6 +211,12 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Source (username or numeric id); repeatable. Default: TELEGRAM_PROBE_SOURCES")
     collect.add_argument("--limit", type=int, default=None,
                          help="Max messages per source for this run (default: COLLECT_HISTORY_LIMIT=1000)")
+    archive = sub.add_parser(
+        "archive-history",
+        help="Collect complete channel history into the separate history_archive schema",
+    )
+    archive.add_argument("--source", action="append", default=None,
+                         help="Source (username or numeric id); repeatable. Default: active channels in channels.md")
     listen = sub.add_parser(
         "listen",
         help="Listen for live NewMessage/MessageEdited/MessageDeleted events for allowed sources",
@@ -226,6 +272,52 @@ async def _run_collect_history(args: argparse.Namespace, settings: Settings, cli
     finally:
         db.close()
     return 0 if all(r.status == "ok" for r in results) else 1
+
+
+async def _run_archive_history(args: argparse.Namespace, settings: Settings, client: Any) -> int:
+    sources: list[str | int] = list(args.source) if args.source else active_sources_from_channels_md()
+    if not sources:
+        sources = list(settings.probe_sources)
+    if not sources:
+        print("No archive sources defined (channels.md, TELEGRAM_PROBE_SOURCES or --source).")
+        return 4
+    try:
+        dsn = settings.require_database_url()
+    except ConfigError as exc:
+        print(f"Config error: {exc}")
+        return 2
+    db = HistoryArchive(dsn)
+    results: list[ArchiveCollectResult] = []
+    try:
+        db.connect()
+        db.ensure_schema()
+    except Exception as exc:  # noqa: BLE001
+        print(f"PostgreSQL connection error: {tg.describe_error(exc)}")
+        db.close()
+        return 2
+    try:
+        print(f"Archive history: sources={len(sources)}", flush=True)
+        for idx, source in enumerate(sources):
+            result = await collect_archive_channel(client, db, source, settings=settings)
+            results.append(result)
+            print(format_archive_result(result), flush=True)
+            if result.status == "complete" and result.channel_id:
+                try:
+                    stats = extract_archive_signals(db, channel_id=int(result.channel_id))
+                    db.commit()
+                    print(format_extraction_stats("archive", stats), flush=True)
+                except Exception as exc:  # noqa: BLE001
+                    db.rollback()
+                    print(f"  (archive signal extraction failed: {tg.describe_error(exc)})", flush=True)
+            if idx < len(sources) - 1 and settings.probe_delay_seconds > 0:
+                await asyncio.sleep(settings.probe_delay_seconds)
+        try:
+            print(format_archive_totals(db.archive_totals()), flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  (archive stats unavailable: {tg.describe_error(exc)})", flush=True)
+    finally:
+        db.close()
+    return 0 if all(r.status in ("complete", "already_complete") for r in results) else 1
 
 
 async def _run_listen(args: argparse.Namespace, settings: Settings, client: Any) -> int:
@@ -430,6 +522,9 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
 
         if args.command == "collect-history":
             return await _run_collect_history(args, settings, client)
+
+        if args.command == "archive-history":
+            return await _run_archive_history(args, settings, client)
 
         if args.command == "listen":
             return await _run_listen(args, settings, client)

@@ -1,0 +1,45 @@
+# Signal Collector - final pinned requirements (Python 3.12+)
+# Exported from uv.lock: runtime, analytics, testing, and all transitive dependencies.
+
+annotated-doc==0.0.7
+annotated-types==0.9.0
+anyio==4.16.0
+certifi==2026.11.20
+click==8.5.1
+colorama==0.4.6 ; sys_platform == 'win32'
+fastapi==0.170.9
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.29.0
+idna==3.22
+iniconfig==2.3.1
+numpy==2.6.0
+opentelemetry-api==1.46.2
+packaging==26.4
+pandas==3.1.2
+pluggy==1.7.0
+psycopg==3.3.10
+psycopg-binary==3.3.10 ; implementation_name != 'pypy'
+psycopg-pool==3.3.4
+pyaes==1.6.1
+pyarrow==27.0.0
+pyasn1==0.6.5
+pydantic==2.14.4
+pydantic-core==2.50.5
+pygments==2.21.0
+pytest==9.2.0
+pytest-asyncio==1.5.0
+python-dateutil==4.0.0
+python-dotenv==1.2.4
+python-socks==3.2.2
+respx==0.23.1
+rsa==4.9.1
+starlette==1.11.2
+ta-lib==0.8.4
+talipp==2.7.0
+telethon==1.46.0
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+tzdata==2026.6
+uvicorn==0.58.0
+websockets==17.4

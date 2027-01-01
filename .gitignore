@@ -199,3 +199,5 @@ sessions/
 logs/
 # Local database backups (prefer storing backups outside the repository)
 backups/
+# Frontend dependencies
+node_modules/

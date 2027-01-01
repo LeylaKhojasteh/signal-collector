@@ -10,11 +10,23 @@ dependencies = [
     "python-dotenv>=1.2.4",
     "python-socks[asyncio]>=2.7.0",
     "psycopg[binary]>=3.2.0",
+    "psycopg-pool>=3.2.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.34.0",
+    "pydantic>=2.10.0",
+    "websockets>=17.4.0",
+    "numpy>=2.6.0",
+    "pandas>=3.1.2",
+    "pyarrow>=27.0.0",
+    "talipp>=2.7.0",
+    "TA-Lib>=0.8.4",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "respx>=0.23.1",
 ]
 
 [tool.uv]
